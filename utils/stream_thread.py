@@ -537,11 +537,32 @@ def camera_worker_process(
 
     reconnect_count = 0
 
+    # App（父行程）被強制結束時（工作管理員「結束工作」、taskkill /F、VS Code 停止除錯），
+    # 不會送 quit 過來；預覽 ffmpeg 又會一直重連成功 → reconnect_count 一直歸零，
+    # worker 永遠不會自己退出，變成孤兒行程。每秒檢查一次父行程，不在了就當成收到 quit。
+    _parent = mp.parent_process()
+    _next_parent_check = 0.0
+
+    def _parent_gone() -> bool:
+        nonlocal _next_parent_check
+        if _parent is None:
+            return False
+        now = time.monotonic()
+        if now < _next_parent_check:
+            return False
+        _next_parent_check = now + 1.0
+        return not _parent.is_alive()
+
     while True:
         # ── 處理指令 ──────────────────────────────────────────────
         # get(timeout=0.1) 取代 get_nowait + sleep，主迴圈自然節流不 busy loop
         try:
-            cmd = cmd_queue.get(timeout=0.1)
+            if _parent_gone():
+                print(f"[{camera_name}] App 已結束（父行程不在），Worker 收尾後退出。")
+                result_queue.cancel_join_thread()   # 沒人收了，結束時不要等它送完
+                cmd = {"action": "quit"}
+            else:
+                cmd = cmd_queue.get(timeout=0.1)
 
             if cmd["action"] == "quit":
                 # UI 已經不收預覽幀了：不要在行程結束時等 frame_queue 把殘留的幀送完
