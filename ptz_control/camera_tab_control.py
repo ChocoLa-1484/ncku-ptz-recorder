@@ -65,6 +65,10 @@ class PtzTabControl(QWidget):
         self.ptz_control = None
         self.connect_worker = None
         self._reconnect_fails = 0   # health_timer 連續重連失敗次數；達上限就停止重試
+        self._nas_copies_pending = 0   # 目前這條串流還在複製到 NAS 的檔案數
+        # 換相機 / 停止串流時還在收尾（寫檔尾、複製到 NAS）的舊串流：留著參考，
+        # 關閉 App 時才知道要不要提醒「還在複製」
+        self._background_threads = []
 
         self.record_timer = QTimer(self) 
         self.record_timer.setInterval(1000) 
@@ -312,10 +316,18 @@ class PtzTabControl(QWidget):
     def _close_stream_thread(self):
         self.stop_recording()
         self._close_imaging_dialog()
-        t = self.stream_thread
+        t, self.stream_thread = self.stream_thread, None
         if t is not None:
-            try: t.stop()
-            finally: self.stream_thread = None
+            try:
+                t.stop()
+                # 等 run() 真的結束再放掉最後一個參考，否則 QThread 被回收時還在跑 →
+                # "QThread: Destroyed while thread is still running" → 整支程式 crash（同多機分頁）
+                t.wait(1500)
+            except Exception as e:
+                print(f"[單機] 關閉串流失敗: {e}")
+            if t.worker_alive():   # 錄過影：worker 在背景收尾 / 複製到 NAS
+                self._background_threads.append(t)
+        self._nas_copies_pending = 0
         self.ptz_control = None
 
     def show_camera(self, name: str):
@@ -496,22 +508,41 @@ class PtzTabControl(QWidget):
               f"(第 {self._reconnect_fails}/{MAX_RECONNECT_ATTEMPTS} 次)")
         self._start_connect_camera()
 
-    def handle_move_up(self):
-        if self.ptz_control: self.ptz_control.move_up()
-    def handle_move_down(self):
-        if self.ptz_control: self.ptz_control.move_down()
-    def handle_move_left(self):
-        if self.ptz_control: self.ptz_control.move_left()
-    def handle_move_right(self):
-        if self.ptz_control: self.ptz_control.move_right()
-    def handle_zoom_in(self):
-        if self.ptz_control: self.ptz_control.zoom_in()
-    def handle_zoom_out(self):
-        if self.ptz_control: self.ptz_control.zoom_out()
+    def _ptz(self, action: str):
+        """送一個 PTZ 指令。相機沒回應 / 斷線時顯示原因，不讓例外往外丟（PyQt5 會整個結束 App）。"""
+        ctrl = self.ptz_control
+        if ctrl is None:
+            return
+        try:
+            getattr(ctrl, action)()
+        except Exception as e:
+            print(f"[單機] PTZ {action} 失敗: {e}")
+            QMessageBox.warning(self, "PTZ 指令失敗", f"相機沒有回應 PTZ 指令：\n{e}")
+
+    def handle_move_up(self):    self._ptz("move_up")
+    def handle_move_down(self):  self._ptz("move_down")
+    def handle_move_left(self):  self._ptz("move_left")
+    def handle_move_right(self): self._ptz("move_right")
+    def handle_zoom_in(self):    self._ptz("zoom_in")
+    def handle_zoom_out(self):   self._ptz("zoom_out")
+
+    def busy_reason(self) -> str:
+        """關閉 App 前的確認用：正在錄影 / 複製到 NAS 時回傳說明，否則回傳空字串。"""
+        if self.record_timer.isActive():
+            return "單機分頁正在錄影。"
+        self._background_threads = [t for t in self._background_threads if t.worker_alive()]
+        if self._nas_copies_pending > 0 or self._background_threads:
+            return "單機分頁正在把影片複製到 NAS。"
+        return ""
 
     # --- 錄影與計時邏輯 ---
     def start_recording(self):
         if not self.stream_thread:
+            return
+        if self.record_timer.isActive():
+            return   # 已在錄影（worker 也會忽略重複的 start_rec），不要把計時歸零
+        if not self.stream_thread.isRunning():
+            QMessageBox.warning(self, "無法錄影", "串流尚未連上或已中斷，請稍候或重新按「讀取串流」。")
             return
 
         # 從存檔位置面板讀設定（同多相機分頁邏輯）
@@ -560,6 +591,9 @@ class PtzTabControl(QWidget):
             self.ui.recording_status_label.setVisible(True)
         # 錄影中鎖住「保留預覽」選項（只在起錄當下讀取，中途切換不生效）
         self.chk_keep_preview.setEnabled(False)
+        # 錄影中鎖住相機下拉選單：換相機會直接把錄到一半的檔案停掉
+        if hasattr(self.ui, "camera_select_combobox"):
+            self.ui.camera_select_combobox.setEnabled(False)
 
         self.record_seconds = 0
         if hasattr(self.ui, "record_time_label"):
@@ -577,12 +611,18 @@ class PtzTabControl(QWidget):
         # 停錄後恢復「保留預覽」選項（直連模式下仍維持停用）
         if hasattr(self, "chk_keep_preview"):
             self.chk_keep_preview.setEnabled(USE_GO2RTC)
+        if hasattr(self.ui, "camera_select_combobox"):
+            self.ui.camera_select_combobox.setEnabled(True)
         self.record_timer.stop()
 
     def _on_nas_copy_status(self, status: str, msg: str):
         """NAS staging 背景複製狀態，顯示在 record_time_label（同多相機分頁策略）。
         status ∈ {"started", "done", "error"}；單機只有一支檔，不需累計進度。"""
         print(f"[單機] NAS 複製狀態 [{status}] {msg}")
+        if status == "started":
+            self._nas_copies_pending += 1
+        elif status in ("done", "error"):
+            self._nas_copies_pending = max(0, self._nas_copies_pending - 1)
         if not hasattr(self.ui, "record_time_label"):
             return
         if status == "started":

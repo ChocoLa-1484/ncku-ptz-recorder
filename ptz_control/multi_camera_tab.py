@@ -6,12 +6,13 @@ from typing import Optional
 from PyQt5.QtWidgets import (
     QWidget, QGridLayout, QGraphicsView, QGraphicsScene, QLabel, QFrame,
     QVBoxLayout, QPushButton, QHBoxLayout, QMessageBox, QCheckBox,
-    QSizePolicy, QGroupBox, QLineEdit, QFileDialog, QRadioButton, QButtonGroup
+    QSizePolicy, QGroupBox, QLineEdit, QFileDialog, QRadioButton, QButtonGroup,
+    QGraphicsRectItem, QGraphicsSimpleTextItem,
 )
 from PyQt5.QtCore import Qt, pyqtSignal, QTimer, QSize
-from PyQt5.QtGui import QFont
-from utils.stream_thread import StreamThread, cleanup_staging_dir, USE_GO2RTC
-from utils.save_location import nas_reachable, ask_local_dir_when_nas_missing
+from PyQt5.QtGui import QFont, QColor, QPen
+from utils.stream_thread import StreamThread, rescue_staging_files, USE_GO2RTC
+from utils.save_location import nas_reachable, ask_local_dir_when_nas_missing, DESKTOP_RECORDINGS_DIR
 from utils.onvif_sync import KeyframeSyncer, SYNC_FIRE_BEFORE_START
 from utils.ui_utils import fit_grid_cell_size, grid_minimum_size_hint
 
@@ -322,11 +323,23 @@ class MultiCameraTab(QWidget):
         self._nas_expected    = 0      # _after_stop snapshot 當下的 started 數
         self._nas_error_msgs  = []     # 各相機 NAS 複製失敗訊息，全部完成後彙整成一個視窗
 
-        # 啟動時清掃 staging 孤兒檔（>24h），免得歷史 crash 殘檔吃硬碟
+        # 錄影錯誤：彙整在同一個視窗（_rec_error_box），出問題的格子標紅字（_rec_error_marks）
+        self._rec_errors: list = []
+        self._rec_error_box: Optional[QMessageBox] = None
+        self._rec_error_marks: dict = {}   # idx -> 格子上的「● 錄影中斷」item
+
+        # 上次 App 當掉 / 在錄影或複製到 NAS 途中被關閉 → staging 裡留著沒進 NAS 的錄影，
+        # 搬到桌面並告訴使用者（舊版是 >24h 直接刪掉）
         try:
-            cleanup_staging_dir()
+            rescued = rescue_staging_files()
         except Exception as _e:
-            print(f"[multi_camera_tab] staging 清理失敗（不致命）: {_e}")
+            rescued = []
+            print(f"[multi_camera_tab] staging 檢查失敗（不致命）: {_e}")
+        if rescued:
+            QTimer.singleShot(1500, lambda n=len(rescued): QMessageBox.information(
+                self, "找到未複製到 NAS 的錄影",
+                f"上次有 {n} 支錄影沒有複製到 NAS（程式在錄影或複製途中被關閉）。\n\n"
+                f"已移到：{DESKTOP_RECORDINGS_DIR}\n\n需要的話請手動複製到 NAS。"))
 
         # go2rtc 模式：建 ONVIF 同步器並預熱連線。錄影起錄時用 SetSynchronizationPoint
         # 強制 8 台同時送 I-frame，對齊起錄時間（解 go2rtc 起錄分散 ~1s 的問題）。
@@ -426,14 +439,16 @@ class MultiCameraTab(QWidget):
         # 使用者在 startup queue 處理中途取消勾選 → 跳過
         if idx < len(self.connect_checkboxes) and not self.connect_checkboxes[idx].isChecked():
             return
-        src  = self.camera_sources[idx]
+        self._start_stream_thread(idx)
+
+    def _start_stream_thread(self, idx: int):
         name = self.camera_names[idx]
         th = StreamThread(
             self.scenes[idx], self.views[idx],
-            camera_ip=src, camera_name=name,
+            camera_ip=self.camera_sources[idx], camera_name=name,
             ui_fps=30, use_substream=True,
         )
-        th.recording_error.connect(lambda msg, n=name: QMessageBox.warning(self, f"錄影錯誤 [{n}]", msg))
+        th.recording_error.connect(lambda msg, k=idx: self._on_recording_error(k, msg))
         th.nas_copy_status.connect(lambda status, msg, n=name: self._on_nas_copy_status(n, status, msg))
         self.threads[idx] = th
         th.start()
@@ -466,16 +481,7 @@ class MultiCameraTab(QWidget):
 
             print(f"[{_name}] health_timer 重連中… "
                   f"(第 {self._reconnect_fails[i]}/{MAX_RECONNECT_ATTEMPTS} 次)")
-            new_th = StreamThread(
-                self.scenes[i], self.views[i],
-                camera_ip=self.camera_sources[i],
-                camera_name=_name,
-                ui_fps=30, use_substream=True,
-            )
-            new_th.recording_error.connect(lambda msg, n=_name: QMessageBox.warning(self, f"錄影錯誤 [{n}]", msg))
-            new_th.nas_copy_status.connect(lambda status, msg, n=_name: self._on_nas_copy_status(n, status, msg))
-            self.threads[i] = new_th
-            new_th.start()
+            self._start_stream_thread(i)
 
     def _mark_reconnect_gaveup(self, idx: int, reason: str = ""):
         # 在該相機格線畫面標示「連線失敗」+ 原因，跟「未連線」（使用者主動斷）做區別
@@ -491,6 +497,66 @@ class MultiCameraTab(QWidget):
             why.setFont(QFont("Arial", 10, QFont.Bold))
             why.setTextWidth(360)
             why.setPos(20, 115)
+
+    # ── 錄影錯誤：彙整成一個視窗 + 格子標紅字 ──────────────────────────
+    def _on_recording_error(self, idx: int, msg: str):
+        """worker 回報錄影失敗（起錄失敗 / 錄影 ffmpeg 中途結束）。
+
+        原本每台各跳一個 modal 視窗：go2rtc 出問題時一次 8 個，要按 8 次確定。改成在出問題的
+        格子標「● 錄影中斷」，訊息彙整到同一個（非 modal）視窗，陸續到的錯誤直接加進去。"""
+        name = self.camera_names[idx]
+        print(f"[{name}] 錄影錯誤：{msg}")
+        self._mark_recording_error(idx)
+        self._rec_errors.append(f"{name}：{msg}")
+        box = self._rec_error_box
+        if box is None:
+            box = QMessageBox(QMessageBox.Warning, "錄影錯誤", "", QMessageBox.Ok, self)
+            box.setWindowModality(Qt.NonModal)
+            box.finished.connect(self._on_rec_error_box_closed)
+            self._rec_error_box = box
+        box.setText("以下相機錄影中斷（畫面上已用紅字標示）：\n\n" + "\n".join(self._rec_errors))
+        box.show()
+        box.raise_()
+
+    def _on_rec_error_box_closed(self, *_):
+        box, self._rec_error_box = self._rec_error_box, None
+        if box is not None:
+            box.deleteLater()
+        self._rec_errors = []
+
+    def _mark_recording_error(self, idx: int):
+        """格子左上角疊一個「● 錄影中斷」（預覽持續更新也蓋不掉），下次開始錄影時清掉。"""
+        self._clear_recording_error_mark(idx)
+        txt = QGraphicsSimpleTextItem("● 錄影中斷")
+        txt.setFont(QFont("Arial", 12, QFont.Bold))
+        txt.setBrush(QColor("#ff3b30"))
+        r = txt.boundingRect()
+        badge = QGraphicsRectItem(0, 0, r.width() + 12, r.height() + 6)
+        badge.setBrush(QColor(0, 0, 0, 190))
+        badge.setPen(QPen(Qt.NoPen))
+        txt.setParentItem(badge)
+        txt.setPos(6, 3)
+        badge.setPos(6, 6)
+        badge.setZValue(100)   # 在預覽畫面（z=0）之上
+        self.scenes[idx].addItem(badge)
+        self._rec_error_marks[idx] = badge
+
+    def _clear_recording_error_mark(self, idx: int):
+        badge = self._rec_error_marks.pop(idx, None)
+        if badge is None:
+            return
+        try:
+            if badge.scene() is not None:
+                badge.scene().removeItem(badge)
+        except RuntimeError:   # 格子被 scene.clear() 過（斷線 / 重連），item 已經不在了
+            pass
+
+    def _clear_recording_errors(self):
+        for idx in list(self._rec_error_marks):
+            self._clear_recording_error_mark(idx)
+        if self._rec_error_box is not None:
+            self._rec_error_box.close()
+            self._on_rec_error_box_closed()
 
     # ── 錄影控制 ───────────────────────────────────────────────────────
     def _start_selected_recording(self):
@@ -518,6 +584,7 @@ class MultiCameraTab(QWidget):
                 self.radio_custom.setChecked(True)
                 save_to_nas = False
                 custom_dir  = local_dir
+        self._clear_recording_errors()        # 上一次錄影的「錄影中斷」標示 / 視窗
         start_at     = time.time() + 3.2      # 3 秒後正式啟動：2s 給 ffmpeg 預熱（RTSP handshake + keyframe），1s 給 worker 就緒
         session_name = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
 
@@ -706,6 +773,14 @@ class MultiCameraTab(QWidget):
                 try: t.resume_preview()
                 except Exception: pass
 
+    def busy_reason(self) -> str:
+        """關閉 App 前的確認用：正在錄影 / 複製到 NAS 時回傳說明，否則回傳空字串。"""
+        if self.record_timer.isActive():
+            return "多機分頁正在錄影。"
+        if self.nas_copy_started > self.nas_copy_done + self.nas_copy_errors:
+            return "多機分頁正在把影片複製到 NAS。"
+        return ""
+
     # ── 清理 ───────────────────────────────────────────────────────────
     def closeEvent(self, event):
         self.startup_timer.stop()
@@ -716,9 +791,13 @@ class MultiCameraTab(QWidget):
                 except Exception: pass
         self.record_timer.stop()
         self._reset_recording_paths()
-        # 先全部 stop()（內部會 join worker process），再 wait() 確認 run() 退出。
-        # 不 wait 直接讓父 widget 解構 → QThread 被 GC 時還 isRunning() →
-        # "QThread: Destroyed while thread is still running" → crash。
+        # 先通知所有 worker 一起結束，再逐一 stop()（內部會 join worker process），
+        # 最後 wait() 確認 run() 退出。不 wait 直接讓父 widget 解構 → QThread 被 GC 時還
+        # isRunning() → "QThread: Destroyed while thread is still running" → crash。
+        for t in self.threads:
+            if t:
+                try: t.request_stop()
+                except Exception: pass
         for t in self.threads:
             if t:
                 try: t.stop()

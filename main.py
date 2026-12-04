@@ -4,8 +4,7 @@ import multiprocessing as mp
 
 
 def _run():
-    from PyQt5.QtWidgets import QApplication, QMainWindow
-    from PyQt5.QtCore import QTimer, Qt
+    from PyQt5.QtWidgets import QApplication, QMainWindow, QMessageBox
     from PyQt5.QtGui import QIcon
 
     from main_window_ui import Ui_MainWindow
@@ -13,7 +12,7 @@ def _run():
     from ptz_control.multi_camera_tab import MultiCameraTab
     from playback_tab import PlaybackTab
     from utils.icons_utils import resource_path
-    from utils.stream_thread import maybe_start_go2rtc, stop_go2rtc
+    from utils.stream_thread import maybe_start_go2rtc, stop_go2rtc, wait_go2rtc_ready
 
     class Main(QMainWindow):
         def __init__(self):
@@ -22,7 +21,7 @@ def _run():
             # USE_GO2RTC=False 時 maybe_start_go2rtc() 直接回 None，等於沒這段。
             self._go2rtc_proc = maybe_start_go2rtc()
             if self._go2rtc_proc is not None:
-                import time as _t; _t.sleep(1.0)   # 等 go2rtc 綁好 RTSP port 再連
+                wait_go2rtc_ready(self._go2rtc_proc)   # 等 go2rtc 綁好 RTSP port 再連
             self.ui = Ui_MainWindow()
             self.ui.setupUi(self)
             # 選單列 / 狀態列都沒在用，藏起來把高度（約 40px）讓給畫面，小筆電比較塞得下
@@ -64,7 +63,23 @@ def _run():
         def set_window_icon(self):
             self.setWindowIcon(QIcon(resource_path('./icons/video-camera.png')))
 
+        def _confirm_close_while_busy(self) -> bool:
+            """錄影中 / 複製到 NAS 中按了關閉 → 先確認，避免誤關。回傳 True = 可以關。"""
+            busy = [r for r in (self.main_tab.busy_reason(), self.ptz_tab.busy_reason()) if r]
+            if not busy:
+                return True
+            ans = QMessageBox.question(
+                self, "確定要關閉？",
+                "\n".join(busy) + "\n\n"
+                "現在關閉會停止錄影、中斷複製。已錄下的影片會保留：還沒複製到 NAS 的檔案，"
+                "下次開啟程式時會自動移到桌面的「PTZ recordings」資料夾。\n\n確定要關閉嗎？",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+            return ans == QMessageBox.Yes
+
         def closeEvent(self, event):
+            if not self._confirm_close_while_busy():
+                event.ignore()
+                return
             if hasattr(self.ptz_tab, "stop_stream"):
                 self.ptz_tab.stop_stream()
             if hasattr(self.main_tab, "close"):
@@ -74,6 +89,7 @@ def _run():
             stop_go2rtc(getattr(self, "_go2rtc_proc", None))
             super().closeEvent(event)
 
+    _install_excepthook()
     app = QApplication(sys.argv)
     _warn_if_credentials_unset()
     window = Main()
@@ -120,6 +136,18 @@ def _setup_utf8_console():
             stream.reconfigure(encoding="utf-8", errors="replace")
         except Exception:
             pass   # 打包成 --noconsole 時 stream 可能是 None
+
+
+def _install_excepthook():
+    """PyQt5 預設：slot / timer 裡沒接住的例外會呼叫 qFatal() → 整個 App 直接結束，
+    錄影中也一樣（例如相機剛好斷線時按 PTZ 方向鍵）。改成只印出 traceback，App 繼續跑。"""
+    import traceback
+
+    def _hook(exc_type, exc, tb):
+        print("[未處理的例外]", flush=True)
+        traceback.print_exception(exc_type, exc, tb)
+
+    sys.excepthook = _hook
 
 
 def _warn_if_credentials_unset():

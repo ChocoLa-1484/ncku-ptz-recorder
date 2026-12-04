@@ -133,6 +133,8 @@ password = 相機密碼
 > 想先啟用環境再用 `python`：PowerShell 用 `.\.venv\Scripts\Activate.ps1`，cmd 用 `.venv\Scripts\activate.bat`。
 終端機會印出每台相機的連線、錄影、NAS 複製 log，除錯時很有用。`start.bat` 會先做 [2-2](#2-2-一鍵安裝) 的快速檢查，再用 `.venv\` 啟動；App 異常結束時視窗會停住讓你看錯誤訊息。啟動預設停在「多機攝影機」分頁。
 
+錄影中或還在複製到 NAS 時按關閉，會先跳確認視窗。
+
 **VS Code**：
 
 1. 安裝 Python 擴充套件（開啟資料夾時會依 `.vscode/extensions.json` 提示）。
@@ -190,6 +192,10 @@ App 本身不改顏色：預覽 / 回放依串流標示的全幅 BT.709 轉 RGB�
 - `True`：`main.py` 啟動時跑 `go2rtc.exe -config go2rtc.yaml`，所有 RTSP 改連 `rtsp://127.0.0.1:8554/<camera_name>`。每台相機只被 go2rtc 連**一次**再分流給預覽+錄影 → 錄影時開預覽較不掉幀。除錯頁：`http://127.0.0.1:1984`。
 - `False`：直連相機（`rtsp://user:pwd@ip:554/stream0`），錄影時強制暫停預覽（相機被連兩次會掉幀）。
 
+go2rtc 用 Windows Job Object 綁在 App 上（`utils/proc_utils.kill_with_this_process`）：App 當掉、被工作管理員結束、VS Code 停止除錯時，go2rtc 會跟著結束，錄影的 ffmpeg 收不到串流會在 1 秒內自己正常收尾（檔案完整），不會一直錄到硬碟滿。沒結束的錄影檔下次開 App 時會被移到桌面（見 NAS staging）。直連模式（`USE_GO2RTC=False`）沒有這層保護。
+
+錄影中某台出錯（起錄失敗、錄影 ffmpeg 中途結束）時，多機分頁會在那一格左上角標紅字「● 錄影中斷」，所有錯誤彙整在同一個視窗，不會每台各跳一個。標示在下次開始錄影時清掉。
+
 go2rtc 模式下起錄時，`utils/onvif_sync.py` 的 `KeyframeSyncer` 會用 ONVIF `SetSynchronizationPoint` 命令 8 台同時送 I-frame。**實測（2026-11）這批相機會回應成功但不會真的插 I-frame**（關鍵幀仍固定每 1.000 s 一個），所以起錄仍會散 0~1 s（GOP 1 s），由回放對齊處理，見下方。
 
 ### 多路同步（錄影 → 回放）
@@ -204,7 +210,9 @@ go2rtc 模式下起錄時，`utils/onvif_sync.py` 的 `KeyframeSyncer` 會用 ON
 
 NAS 模式錄影先寫 `%TEMP%\PTZ_staging\<session>\`，停錄後 daemon thread `shutil.copy2` 到 NAS（預設 `Z:\PTZ recordings`）。理由：8 路 1080p120 直寫 SMB 會掉 2~3% 幀。NAS 連不到時檔案改存桌面 `PTZ recordings\`（不會被 24h 清理刪掉）。
 
-**開始錄影前**會先檢查 NAS 路徑的根（如 `Z:\` 或 `\\server\share\`）是否存在（`utils/save_location.py`）；不存在就跳一次對話框，讓使用者選「改存桌面」/「選擇資料夾…」/「取消錄影」，並自動把存檔位置切到「自訂」。若錄影途中 NAS 才斷線，停錄後所有相機的複製失敗會彙整成**一個**視窗（不再每台各跳一次）。開機時 `cleanup_staging_dir()` 清 >24h 的 staging 孤兒檔。
+**開始錄影前**會先檢查 NAS 路徑的根（如 `Z:\` 或 `\\server\share\`）是否存在（`utils/save_location.py`）；不存在就跳一次對話框，讓使用者選「改存桌面」/「選擇資料夾…」/「取消錄影」，並自動把存檔位置切到「自訂」。若錄影途中 NAS 才斷線，停錄後所有相機的複製失敗會彙整成**一個**視窗（不再每台各跳一次）。
+
+複製到 NAS 時先寫 `<檔名>.part`、完成才改名，中斷時 NAS 上不會留下看起來完整的半截檔。App 在錄影 / 複製途中被關閉或當掉時，staging 裡沒進 NAS 的檔案會在下次啟動時由 `rescue_staging_files()` 移到桌面 `PTZ recordings\<session>\` 並跳視窗提示（舊版是 >24h 直接刪掉）。「桌面」用 Windows 的實際桌面位置（OneDrive 備份桌面時是 `OneDrive\Desktop`）。
 
 ---
 
