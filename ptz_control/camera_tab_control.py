@@ -69,6 +69,9 @@ class PtzTabControl(QWidget):
         # 換相機 / 停止串流時還在收尾（寫檔尾、複製到 NAS）的舊串流：留著參考，
         # 關閉 App 時才知道要不要提醒「還在複製」
         self._background_threads = []
+        # 切到別的分頁時預覽斷線（見 set_tab_active）。main.py 啟動時會設成實際狀態。
+        self._tab_active = True
+        self._preview_paused_hidden = False   # True = 因為離開分頁而暫停，回來要恢復
 
         self.record_timer = QTimer(self) 
         self.record_timer.setInterval(1000) 
@@ -328,7 +331,28 @@ class PtzTabControl(QWidget):
             if t.worker_alive():   # 錄過影：worker 在背景收尾 / 複製到 NAS
                 self._background_threads.append(t)
         self._nas_copies_pending = 0
+        self._preview_paused_hidden = False
         self.ptz_control = None
+
+    def set_tab_active(self, active: bool):
+        """main.py 切分頁時呼叫。離開單機分頁 → 預覽斷線（預覽 ffmpeg 結束、RTSP 連線關閉；
+        worker 跟 PTZ 連線保留）；回來 → 恢復。錄影中不動，錄影照常進行。"""
+        if active == self._tab_active:
+            return
+        self._tab_active = active
+        t = self.stream_thread
+        if not active:
+            if t is not None and t.isRunning() and not self.record_timer.isActive():
+                t.pause_preview()
+                self._preview_paused_hidden = True
+            return
+        if self._preview_paused_hidden:
+            self._preview_paused_hidden = False
+            if t is not None:
+                t.resume_preview()
+        # 不在這個分頁時不做自動重連（見 _check_stream_health）；回來時串流已斷就馬上重連
+        if self.streaming and (t is None or not t.isRunning()):
+            self._check_stream_health()
 
     def show_camera(self, name: str):
         """從多機分頁點格子進來：選好這台並連線（已在串流就切換相機）。
@@ -447,6 +471,10 @@ class PtzTabControl(QWidget):
         # 複製失敗時由 _on_nas_copy_status 跳 QMessageBox 警告。
         self.stream_thread.nas_copy_status.connect(self._on_nas_copy_status)
         self.stream_thread.start()
+        if not self._tab_active:
+            # 保險：不在單機分頁時建立的串流，先不開預覽，切回來再恢復
+            self.stream_thread.pause_preview()
+            self._preview_paused_hidden = True
         # PTZ 按鈕只有 ONVIF PTZ 連線成功才啟用；錄影按鈕不論機型都可用。
         if ptz_ctrl is not None:
             self._enable_control_buttons()
@@ -487,6 +515,8 @@ class PtzTabControl(QWidget):
         MAX_RECONNECT_ATTEMPTS 次就停止重試，避免離線相機一直洗 log。"""
         if not self.streaming:
             return
+        if not self._tab_active:
+            return  # 不在單機分頁：重連會又把預覽打開，等切回來（set_tab_active）再說
         if self.connect_worker is not None and self.connect_worker.isRunning():
             return  # PTZ 連線正在進行中，不要干擾
         if self.stream_thread is not None and self.stream_thread.isRunning():

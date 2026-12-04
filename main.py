@@ -58,15 +58,20 @@ def _run():
             self.playback_tab.previewsShouldResume.connect(
                 lambda *_: self.main_tab.resume_previews("playback"))
 
-            # 在單機分頁時，多機分頁 8 台的預覽斷開（反正看不到，省 iGPU / 網路 / 相機連線），
-            # 切到別的分頁再分批連回來。正在錄影的相機不受影響。
-            # 放在 setCurrentIndex 之後才接，避免啟動時多跑一次暫停 / 恢復。
+            # 只有眼前這個分頁的預覽連著（反正看不到，省 iGPU / 網路 / 相機連線）：
+            #   在單機分頁 → 多機分頁 8 台的預覽斷開，切走後分批連回來
+            #   離開單機分頁 → 單機那台的預覽斷開，切回來再連
+            # 正在錄影的相機不受影響。放在 setCurrentIndex 之後才接，避免啟動時多跑一次暫停 / 恢復。
+            self.ptz_tab.set_tab_active(self.ui.Two_d_Tab.currentWidget() is self.ptz_tab)
             self.ui.Two_d_Tab.currentChanged.connect(self._on_tab_changed)
 
         def _on_tab_changed(self, _index):
+            # 先斷要離開的、再連要進來的，避免兩邊同時佔著解碼器 / 連線
             if self.ui.Two_d_Tab.currentWidget() is self.ptz_tab:
                 self.main_tab.pause_previews("single_tab")
+                self.ptz_tab.set_tab_active(True)
             else:
+                self.ptz_tab.set_tab_active(False)
                 self.main_tab.resume_previews("single_tab")
 
         def open_camera_tab(self, src, name):
