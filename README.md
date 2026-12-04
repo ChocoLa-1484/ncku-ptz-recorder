@@ -18,7 +18,7 @@ PyQt5 GUI，錄影與解碼交給 ffmpeg 子行程，可選用 go2rtc 做本機 
 | 網路 | **接場館區網**，與相機同網段（預設 `10.30.3.0/24`），RTSP 走 TCP。8 台 1080p120 合計約 50~65 Mbps；經 VPN / 校園路由（ping > 5 ms）實測只撐約 2 台，8 台同時錄每台只收到 2~5 成的幀。`check.bat` 第 7 項會檢查 |
 | 硬碟 | 錄影檔很大（1080p120，~1.5 GB/分/路）；NAS 模式先寫本機 TEMP 再背景複製 |
 
-外部執行檔（**很大、不進版控**，下載方式見 [2-3](#2-3-外部執行檔必要)）：
+外部執行檔（**很大、不進版控**；`start.bat` 第一次執行會自動下載，見 [2-2](#2-2-一鍵安裝)）：
 
 | 檔案 | 版本 | 用途 |
 |---|---|---|
@@ -37,21 +37,20 @@ git clone https://github.com/ZhengMo1220/ncku-ptz-recorder.git
 cd ncku-ptz-recorder
 ```
 
-### 2-2. Python 環境（uv，建議）
+### 2-2. 一鍵安裝
 
-沒有 uv 先裝一次（PowerShell）：
+**直接雙擊 `start.bat`**（或在終端機執行 `.\start.bat`）。第一次執行會自動完成全部安裝，然後開啟 App：
 
-```powershell
-powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | iex"
-```
+1. 建立 `.venv`（Python 3.14）：有 [uv](https://docs.astral.sh/uv/) 就用 uv（會自己下載 Python 3.14）；沒有 uv 但有 `py -3.14` 就用它；兩者都沒有會**自動安裝 uv**。
+2. 安裝 `requirements.txt` 的套件。
+3. 下載 `ffmpeg.exe` / `ffprobe.exe` / `go2rtc.exe`（[2-3](#2-3-外部執行檔必要) 的固定版本，下載後檢查 SHA-256）放到專案根目錄。
+4. 沒有 `config.ini` 就從範本複製一份（**帳密還是要自己填**，見 [2-4](#2-4-相機帳密必要)）。
 
-然後在專案根目錄執行：
+需要網路，大約 1~3 分鐘（主要是 ffmpeg 的 109 MB）。之後每次執行只做快速檢查（約 0.2 秒、**不需要網路**，現場沒外網也能啟動）：缺什麼才補什麼，`requirements.txt` 有改才重新安裝套件。
 
-```bat
-install.bat
-```
-
-`install.bat` 會：有 uv 就用 `uv venv --python 3.14 .venv` + `uv pip install -r requirements.txt`；沒有 uv 才退回 `py -3.14 -m venv` + pip（需先從 python.org 裝 3.14）。順便從範本建立 `config.ini`。
+- 只想安裝、不開 App：執行 `install.bat`（可重複執行，只補缺的部分）。
+- 實際的檢查 / 安裝邏輯在 `setup_env.py`（只用標準函式庫）；要升級 ffmpeg / go2rtc 版本時改這個檔的網址和 SHA-256。
+- `.venv` 壞掉或想重裝：刪掉 `.venv` 資料夾再執行 `start.bat`。
 
 手動版：
 
@@ -60,11 +59,11 @@ uv venv --python 3.14 .venv
 uv pip install --python .venv\Scripts\python.exe -r requirements.txt
 ```
 
-> conda 也能用（`conda create -n ptz -c conda-forge python=3.14 pip`，`conda activate ptz` 後 `pip install -r requirements.txt`），`start.bat` / `packing.bat` 在沒有 `.venv` 時會使用目前已啟用的 conda 環境。
+> conda 也能用（`conda create -n ptz -c conda-forge python=3.14 pip`，`conda activate ptz` 後 `pip install -r requirements.txt`，再 `python main.py`）。`start.bat` 一律使用 `.venv`；`check.bat` / `packing.bat` 在沒有 `.venv` 時會使用目前已啟用的 conda 環境。
 
 ### 2-3. 外部執行檔（必要）
 
-這三個 exe 太大（ffmpeg/ffprobe 各約 100 MB），**不放在 GitHub**，要自己下載。以下連結都是**已測試過的固定版本**（與開發機上的檔案逐位元組相同），請不要換成最新版：程式裡有針對 ffmpeg 8.x 的 QSV 行為做處理，新版未經測試。
+這三個 exe 太大（ffmpeg/ffprobe 各約 100 MB），**不放在 GitHub**。`start.bat` / `install.bat` 會自動下載，以下是手動下載的備案（例如公司 / 學校網路擋自動下載時）。連結都是**已測試過的固定版本**（與開發機上的檔案逐位元組相同），請不要換成最新版：程式裡有針對 ffmpeg 8.x 的 QSV 行為做處理，新版未經測試。
 
 | 步驟 | 下載（點了直接下載 zip） | 從 zip 裡取出 |
 |---|---|---|
@@ -90,11 +89,7 @@ ncku-ptz-recorder\
 
 ### 2-4. 相機帳密（必要）
 
-帳密**不進版控**。複製範本並填入實際帳密：
-
-```bat
-copy config.example.ini config.ini
-```
+帳密**不進版控**。`start.bat` / `install.bat` 會從範本建立 `config.ini`（或手動 `copy config.example.ini config.ini`），用記事本打開填入實際帳密：
 
 ```ini
 [camera]
@@ -136,7 +131,7 @@ password = 相機密碼
 
 > PowerShell 不會執行目前資料夾的檔案，所以要加 `.\`（打 `start.bat` 會說無法辨識）。
 > 想先啟用環境再用 `python`：PowerShell 用 `.\.venv\Scripts\Activate.ps1`，cmd 用 `.venv\Scripts\activate.bat`。
-終端機會印出每台相機的連線、錄影、NAS 複製 log，除錯時很有用。`start.bat` 使用的直譯器順序：`.venv\` → 已啟用的 conda 環境 → `py -3.14`。啟動預設停在「多機攝影機」分頁。
+終端機會印出每台相機的連線、錄影、NAS 複製 log，除錯時很有用。`start.bat` 會先做 [2-2](#2-2-一鍵安裝) 的快速檢查，再用 `.venv\` 啟動；App 異常結束時視窗會停住讓你看錯誤訊息。啟動預設停在「多機攝影機」分頁。
 
 **VS Code**：
 
@@ -282,7 +277,8 @@ tab.set_annotate_hook(fn)   # fn: (frame_bgr: np.ndarray, cam_name: str) -> np.n
 main.py                     進入點；建三個分頁、啟動/收 go2rtc、GC 調校
 main_window.ui / _ui.py     外框（QTabWidget），可 pyuic5 重生
 compile.bat                 只重生 main_window_ui.py（勿碰 ptz_control_ui.py）
-install.bat / start.bat     用 uv 建 .venv (Python 3.14) / 啟動
+start.bat                   一鍵啟動：先跑 install.bat /auto（快速檢查 / 自動安裝）再開 App
+install.bat / setup_env.py  建 .venv (Python 3.14)、裝套件、下載 ffmpeg/ffprobe/go2rtc、建 config.ini
 check.bat / check_env.py    環境自我檢查（exe、帳密、8 台相機、go2rtc）
 packing.bat / main.spec     PyInstaller onefile 打包
 config.example.ini          相機帳密範本 → 複製成 config.ini（不進版控）

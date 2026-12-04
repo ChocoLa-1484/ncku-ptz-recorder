@@ -72,7 +72,7 @@ for exe, args, want in [("ffmpeg.exe", ["-version"], "8.1.1"),
                         ("go2rtc.exe", ["-version"], "1.9.14")]:
     if not os.path.isfile(exe):
         exe_ok[exe] = False
-        report(False, exe, "不存在！依 README 2-3 下載後放到和 main.py 同一層")
+        report(False, exe, "不存在！執行 install.bat（或 start.bat）會自動下載；手動下載見 README 2-3")
         continue
     try:
         out = subprocess.run([os.path.abspath(exe)] + args, capture_output=True, timeout=15,
