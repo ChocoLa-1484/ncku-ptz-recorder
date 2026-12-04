@@ -328,6 +328,11 @@ class MultiCameraTab(QWidget):
         self._rec_error_box: Optional[QMessageBox] = None
         self._rec_error_marks: dict = {}   # idx -> 格子上的「● 錄影中斷」item
 
+        # 預覽暫停（見 pause_previews）：還有任何 reason 就維持暫停
+        self._preview_pause_reasons: set = set()
+        self._resume_gen = 0               # 分批恢復進行中又被暫停 → 舊的恢復作廢
+        self._recording_idx: set = set()   # 正在錄影的相機，暫停 / 恢復預覽時不動
+
         # 上次 App 當掉 / 在錄影或複製到 NAS 途中被關閉 → staging 裡留著沒進 NAS 的錄影，
         # 搬到桌面並告訴使用者（舊版是 >24h 直接刪掉）
         try:
@@ -432,6 +437,9 @@ class MultiCameraTab(QWidget):
 
     # ── 攝影機串流 ─────────────────────────────────────────────────────
     def _start_next_camera(self):
+        if self._preview_pause_reasons:
+            self.startup_timer.stop()   # 預覽暫停中先不連，resume_previews 會再啟動
+            return
         if not self.pending_cameras:
             self.startup_timer.stop()
             return
@@ -456,6 +464,8 @@ class MultiCameraTab(QWidget):
     def _restart_dead_threads(self):
         if self.record_timer.isActive():
             return  # 錄影中不重啟，重啟後也不會繼續錄影
+        if self._preview_pause_reasons:
+            return  # 預覽暫停中（例如在單機分頁）：重連會又把預覽打開
         for i, t in enumerate(self.threads):
             if t is None or i >= len(self.camera_sources):
                 continue
@@ -619,6 +629,7 @@ class MultiCameraTab(QWidget):
             self.syncer.trigger_at(_sync_idx, start_at - SYNC_FIRE_BEFORE_START)
 
         if started_count > 0:
+            self._recording_idx = set(_sync_idx)
             self.btn_start_all.setEnabled(False)
             self.btn_stop_all.setEnabled(True)
             # 錄影中鎖住「保留預覽」選項（只在起錄當下讀取，中途切換不生效，停用免誤會）
@@ -640,14 +651,18 @@ class MultiCameraTab(QWidget):
             QMessageBox.warning(self, "部分錄影失敗", "\n".join(errors))
 
     def _stop_all_recording(self):
+        # 還有別的暫停原因（例如回放載入中）就先不恢復預覽，等 resume_previews 再一起恢復
+        resume_now = not self._preview_pause_reasons
         for t in self.threads:
             if t:
                 try: t.stop_recording()
                 except Exception: pass
                 # 錄影結束 → 恢復 preview。resume_preview 對沒被 pause 的 thread
                 # 是 no-op（worker 端有 if preview_paused 檢查），所以可以無腦呼叫。
-                try: t.resume_preview()
-                except Exception: pass
+                if resume_now:
+                    try: t.resume_preview()
+                    except Exception: pass
+        self._recording_idx = set()
         self.btn_start_all.setEnabled(True)
         self.btn_stop_all.setEnabled(False)
         # 停錄後恢復「保留預覽」選項（直連模式下仍維持停用）
@@ -755,23 +770,46 @@ class MultiCameraTab(QWidget):
                 view.setFixedSize(cell_w, cell_h)
                 scene.setSceneRect(0, 0, cell_w, cell_h)
 
-    # ── 全機預覽暫停 / 恢復（切到 playback tab 時用） ──────────────────
-    def pause_all_previews(self):
-        """暫停所有 live preview（送 pause_preview cmd 到 worker，輕量、不殺 worker process）。
-        錄影中不執行，避免影響錄影的 RTSP→mp4 -c copy child（雖然兩者獨立但保守起見）。"""
-        if self.record_timer.isActive():
-            return
-        for t in self.threads:
-            if t is not None and t.isRunning():
+    # ── 全機預覽暫停 / 恢復 ────────────────────────────────────────────
+    # 誰要暫停用 reason 區分，全部解除才恢復：
+    #   "single_tab"：切到單機分頁（多機畫面看不到，斷開省 iGPU / 網路 / 相機連線）
+    #   "playback"  ：回放載入 + 等第一幀期間（避免 16 路解碼器同時初始化）
+    # 正在錄影的相機（_recording_idx）不動：錄影時預覽是否暫停由「錄影時保留預覽」決定。
+    def pause_previews(self, reason: str):
+        """送 pause_preview 給 worker：預覽 ffmpeg 結束，跟 go2rtc / 相機的 RTSP 連線也一起斷開。
+        worker 行程保留（不用重新 spawn），恢復時只要重開 ffmpeg。"""
+        self._preview_pause_reasons.add(reason)
+        self._resume_gen += 1          # 取消還沒跑完的分批恢復
+        self.startup_timer.stop()      # 還沒連上的相機等恢復時再連
+        for i, t in enumerate(self.threads):
+            if t is not None and t.isRunning() and i not in self._recording_idx:
                 try: t.pause_preview()
                 except Exception: pass
 
-    def resume_all_previews(self):
-        """恢復所有 live preview（送 resume_preview cmd，worker 主迴圈自動重啟 ffmpeg）。"""
-        for t in self.threads:
+    def resume_previews(self, reason: str):
+        self._preview_pause_reasons.discard(reason)
+        if self._preview_pause_reasons:
+            return
+        if self.pending_cameras and not self.startup_timer.isActive():
+            self.startup_timer.start(300)
+        # 分批恢復（每台隔 300ms，跟啟動時一樣）：避免 8 路同時重連 go2rtc / 相機、
+        # 同時初始化硬體解碼器
+        self._resume_gen += 1
+        gen = self._resume_gen
+        live = [i for i, t in enumerate(self.threads) if t is not None and t.isRunning()]
+        for n, idx in enumerate(live):
+            QTimer.singleShot(n * 300, lambda k=idx, g=gen: self._resume_one_preview(k, g))
+
+    def _resume_one_preview(self, idx: int, gen: int):
+        # 這段時間內又被暫停了 / 開始錄影了 → 不恢復
+        if gen != self._resume_gen or self._preview_pause_reasons or idx in self._recording_idx:
+            return
+        t = self.threads[idx]
+        try:
             if t is not None and t.isRunning():
-                try: t.resume_preview()
-                except Exception: pass
+                t.resume_preview()
+        except RuntimeError:
+            pass   # App 關閉中，QThread 已被刪除
 
     def busy_reason(self) -> str:
         """關閉 App 前的確認用：正在錄影 / 複製到 NAS 時回傳說明，否則回傳空字串。"""

@@ -53,8 +53,21 @@ def _run():
             # 只在 playback 真的在「載入 + 等第一幀」期間暫停 live preview，避免那段
             # 8 路 ffmpeg 同時 QSV decoder init 撞爆 iGPU → CPU 軟解 fallback → 100%。
             # 載入完成、seek 完成、clear 之後立即恢復 live preview。
-            self.playback_tab.previewsShouldPause.connect(self.main_tab.pause_all_previews)
-            self.playback_tab.previewsShouldResume.connect(self.main_tab.resume_all_previews)
+            self.playback_tab.previewsShouldPause.connect(
+                lambda *_: self.main_tab.pause_previews("playback"))
+            self.playback_tab.previewsShouldResume.connect(
+                lambda *_: self.main_tab.resume_previews("playback"))
+
+            # 在單機分頁時，多機分頁 8 台的預覽斷開（反正看不到，省 iGPU / 網路 / 相機連線），
+            # 切到別的分頁再分批連回來。正在錄影的相機不受影響。
+            # 放在 setCurrentIndex 之後才接，避免啟動時多跑一次暫停 / 恢復。
+            self.ui.Two_d_Tab.currentChanged.connect(self._on_tab_changed)
+
+        def _on_tab_changed(self, _index):
+            if self.ui.Two_d_Tab.currentWidget() is self.ptz_tab:
+                self.main_tab.pause_previews("single_tab")
+            else:
+                self.main_tab.resume_previews("single_tab")
 
         def open_camera_tab(self, src, name):
             self.ui.Two_d_Tab.setCurrentWidget(self.ptz_tab)

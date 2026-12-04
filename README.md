@@ -152,7 +152,7 @@ password = 相機密碼
 | 分頁 | 檔案 | 功能 |
 |---|---|---|
 | 單機攝影機 | `ptz_control/camera_tab_control.py` | 選一台相機看大畫面、ONVIF PTZ 方向/zoom 控制（限 `Ptz*`）、單路錄影。錄影中會顯示紅點 `recording_status_label`。「影像設定…」可直接調相機畫面（見下方「相機影像設定」） |
-| 多機攝影機 | `ptz_control/multi_camera_tab.py` | 2×4 格線同時預覽 8 台 `Ptz01~Ptz08`、勾選多台同步錄影、可勾選要不要連線（壓力測試承載上限）。點格子會跳到「單機攝影機」分頁並連線那台（可直接操作 PTZ） |
+| 多機攝影機 | `ptz_control/multi_camera_tab.py` | 2×4 格線同時預覽 8 台 `Ptz01~Ptz08`、勾選多台同步錄影、可勾選要不要連線（壓力測試承載上限）。點格子會跳到「單機攝影機」分頁並連線那台（可直接操作 PTZ）。切到單機分頁時 8 台的預覽會斷線，切走後每台隔 0.3 秒連回來（見下方「預覽暫停」） |
 | 同步播放 | `playback_tab.py` | 選一個錄影資料夾，依相機名前綴配對 mp4，8 路同步回放。依各檔第一幀的時間戳記（PTS `start_time`）對齊（`ALIGN_MODE = "pts"`），見下方「多路同步」 |
 
 ### 相機影像設定（單機分頁「影像設定…」）
@@ -184,6 +184,13 @@ App 本身不改顏色：預覽 / 回放依串流標示的全幅 BT.709 轉 RGB�
   - `camera_worker_process`：獨立 **process**（`mp.Process`），跑 ffmpeg 預覽 + ffmpeg 錄影，靠三個 `mp.Queue`（frame / cmd / result）與主行程溝通。
   - `StreamThread(QThread)`：UI 端代理，把 worker 的 JPEG 幀丟上 GUI，並轉發 `start_recording` / `pause_preview` / `resume_preview` / `stop` 等指令。
 - 錄影管線是 **`ffmpeg -i rtsp ... -c:v copy out.mp4`**（零解碼零編碼，直接抄 H.264 packet）。所以 `start_recording()` 的 `target_fps` / `frame_size` / `fourcc` 參數目前**沒有作用**，錄的是相機原生串流。
+
+**預覽暫停**（`MultiCameraTab.pause_previews(reason)` / `resume_previews(reason)`）：worker 收到 `pause_preview` 會結束預覽 ffmpeg，RTSP 連線跟著斷開（go2rtc 模式下沒人看的相機，go2rtc 也會斷開跟相機的連線）；worker 行程保留，恢復時只重開 ffmpeg。兩個來源，全部解除才恢復：
+
+- `"single_tab"`：切到單機分頁（`main.py` 的 `_on_tab_changed`）。多機畫面反正看不到，斷開可把 iGPU 解碼、網路頻寬留給單機大畫面。
+- `"playback"`：同步播放分頁載入 / seek 等第一幀期間（避免 8 路回放 + 8 路預覽同時初始化 QSV 解碼器）。
+
+正在錄影的相機不受影響（錄影時預覽要不要開，照「錄影時保留預覽」）。暫停期間不會連還沒連上的相機、也不會自動重連。
 
 ### go2rtc 模式（`USE_GO2RTC`，預設 `True`）
 

@@ -291,7 +291,7 @@ class _ProbeThread(QThread):
 
 # ────────────────────────── PlaybackTab ──────────────────────────
 class PlaybackTab(QWidget):
-    # 給 main.py 接到 multi_camera_tab.pause_all_previews / resume_all_previews。
+    # 給 main.py 接到 multi_camera_tab.pause_previews / resume_previews（reason="playback"）。
     # 在 load + 等第一幀、seek + 等第一幀的「8 路 ffmpeg QSV decoder init 同時噴」階段
     # 暫停 live preview，避免 16 個 QSV session 撞爆 iGPU。
     previewsShouldPause  = pyqtSignal()

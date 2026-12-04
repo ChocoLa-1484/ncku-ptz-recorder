@@ -562,13 +562,16 @@ def camera_worker_process(
                 if not preview_paused:
                     _stop_preview()
                     preview_paused = True
-                    print(f"[{camera_name}] 預覽已暫停（放大視窗）。")
+                    print(f"[{camera_name}] 預覽已暫停（ffmpeg 已結束，串流連線已斷開）。")
 
             elif cmd["action"] == "resume_preview":
                 if preview_paused:
                     preview_paused  = False
                     reconnect_count = 0
-                    print(f"[{camera_name}] 預覽恢復，主迴圈會自動重連 ffmpeg。")
+                    # 直接重開預覽 ffmpeg（原本交給下面的健康檢查，會先 sleep 2 秒、
+                    # 還印出「預覽 ffmpeg 結束…嘗試重連」誤導人）。開不起來才交給健康檢查重試。
+                    if not _disable_preview and _start_preview():
+                        print(f"[{camera_name}] 預覽恢復。")
 
             elif cmd["action"] == "start_rec":
                 if rec_active and ffmpeg_process and ffmpeg_process.poll() is None:
