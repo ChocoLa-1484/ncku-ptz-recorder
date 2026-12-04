@@ -20,6 +20,8 @@ recordings/
 ffmpeg.exe
 ffprobe.exe
 go2rtc.exe
+# setup_env.py 下載中斷時留下的半成品
+*.exe.part
 
 # ── Claude Code 本機設定 ─────────────────────────
 .claude/settings.local.json

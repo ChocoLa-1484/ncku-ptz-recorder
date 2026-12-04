@@ -206,11 +206,12 @@ class _CameraDecoder:
                 return frame
         return None
 
-    def peek_latest(self) -> Optional[np.ndarray]:
-        """看最新一幀但不取走，用來 seek 後立刻刷新顯示。"""
+    def peek_first(self) -> Optional[np.ndarray]:
+        """看最舊一幀（= seek 位置那一幀）但不取走，用來載入 / seek 後立刻刷新顯示。
+        （原本看最新一幀：buffer 已經多解了幾幀時，按播放畫面會先往回跳。）"""
         with self.buffer_lock:
             if self.buffer:
-                return self.buffer[-1]
+                return self.buffer[0]
         return None
 
     def is_eof(self) -> bool:
@@ -227,17 +228,21 @@ class _CameraDecoder:
         stdout = proc.stdout
         try:
             while not self.stop_event.is_set():
-                # Windows pipe 偶爾切短，要拼完整一幀才 reshape
-                data = bytearray()
-                while len(data) < self.frame_bytes:
+                # Windows pipe 偶爾切短，要拼完整一幀才 reshape。
+                # 每幀一塊新 buffer（幀要放進 ring buffer），readinto 直接寫入，不再多複製。
+                data = bytearray(self.frame_bytes)
+                view = memoryview(data)
+                got = 0
+                while got < self.frame_bytes:
                     if self.stop_event.is_set():
                         return
-                    chunk = stdout.read(self.frame_bytes - len(data))
-                    if not chunk:
+                    n = stdout.readinto(view[got:])
+                    if not n:
                         self.eof = True
                         return
-                    data.extend(chunk)
-                frame = np.frombuffer(bytes(data), np.uint8).reshape((self.H, self.W, 3))
+                    got += n
+                view.release()
+                frame = np.frombuffer(data, np.uint8).reshape((self.H, self.W, 3))
 
                 # backpressure：buffer 滿就等 consumer pop 一格再寫
                 with self.buffer_lock:
@@ -286,7 +291,7 @@ class _ProbeThread(QThread):
 
 # ────────────────────────── PlaybackTab ──────────────────────────
 class PlaybackTab(QWidget):
-    # 給 main.py 接到 multi_camera_tab.pause_all_previews / resume_all_previews。
+    # 給 main.py 接到 multi_camera_tab.pause_previews / resume_previews（reason="playback"）。
     # 在 load + 等第一幀、seek + 等第一幀的「8 路 ffmpeg QSV decoder init 同時噴」階段
     # 暫停 live preview，避免 16 個 QSV session 撞爆 iGPU。
     previewsShouldPause  = pyqtSignal()
@@ -307,7 +312,12 @@ class PlaybackTab(QWidget):
         self._is_playing:         bool                        = False
         self._play_start_t:       float                       = 0.0
         self._play_start_time_ms: float                       = 0.0
-        self._probe_thread:       Optional[_ProbeThread]       = None
+        # 播放開始後每路已經取出的幀數（依 wall-clock 決定該播到第幾幀，見 _on_tick）
+        self._frames_taken:       Dict[str, int]              = {}
+        # 探測執行緒：不能 terminate（強制中止 Python 執行緒可能讓整個程式卡死），
+        # 清空 / 重新載入時只把 generation +1 讓舊結果作廢，讓它自己跑完。
+        self._probe_gen:          int                         = 0
+        self._probe_threads:      List[_ProbeThread]          = []
         # 追蹤目前是不是已 emit pause（用來避免重複 emit / 漏 emit resume）
         self._previews_paused:    bool                        = False
 
@@ -491,14 +501,24 @@ class PlaybackTab(QWidget):
         self._emit_preview_pause()
 
         self.lbl_status.setText(f"探測 {len(valid)} 支影片中…")
-        self._probe_thread = _ProbeThread(valid)
-        self._probe_thread.done.connect(self._on_probe_done)
-        self._probe_thread.start()
+        gen = self._probe_gen
+        th = _ProbeThread(valid)
+        th.done.connect(lambda info, mx, g=gen: self._on_probe_done(g, info, mx))
+        self._probe_threads.append(th)   # 保留參考：跑完前被回收會讓程式 crash
+        th.start()
 
-    def _on_probe_done(self, info: Dict[str, Dict], max_dur_ms: float):
-        if not info or max_dur_ms <= 0:
-            self.lbl_status.setText("影片探測失敗")
+    def _on_probe_done(self, gen: int, info: Dict[str, Dict], max_dur_ms: float):
+        if gen != self._probe_gen:
+            return   # 探測途中按了清空 / 換資料夾 → 這是舊結果
+        # 時長讀不到（檔案損毀、錄影中途當掉沒寫完）→ 跳過那支，不要讓它把可播長度拉成 0
+        for name in [n for n, m in info.items() if m["duration_ms"] <= 0]:
+            print(f"[playback] {name} 讀不到影片長度（檔案可能損毀），略過：{info[name]['path']}")
+            del info[name]
+        if not info:
+            self.lbl_status.setText("影片探測失敗（檔案可能損毀）")
+            self._emit_preview_resume()   # 否則多機分頁的預覽會一直停著
             return
+        max_dur_ms = max(m["duration_ms"] for m in info.values())
         self._video_info  = info
 
         self._offset_ms, self._duration_ms = self._compute_alignment(info, max_dur_ms)
@@ -548,22 +568,32 @@ class PlaybackTab(QWidget):
     def _check_first_frames(self):
         if not self._decoders:
             self._first_frame_timer.stop()
+            self.lbl_status.setText("影片解碼器啟動失敗")
+            self._emit_preview_resume()
             return
-        all_ready = True
+        waiting, failed = False, []
         for name, dec in self._decoders.items():
-            frame = dec.peek_latest()
+            frame = dec.peek_first()
             if frame is not None:
                 self._show_bgr(name, frame)
+            elif dec.is_eof():
+                # ffmpeg 已結束卻沒有任何一幀：檔案損毀，或 seek 位置超過這支的結尾。
+                # 不能一直等它（原本會永遠「等待第一幀」，多機預覽也一直停著）。
+                failed.append(name)
             else:
-                all_ready = False
-        if all_ready:
-            self._first_frame_timer.stop()
-            total_str = self._fmt(self._duration_ms / 1000.0)
-            self.lbl_status.setText(f"已載入 {len(self._decoders)} 支，總長 {total_str}")
-            self.btn_play.setEnabled(True)
-            self.seek_slider.setEnabled(True)
-            # 載入 / seek 階段結束，把 live preview 還回去
-            self._emit_preview_resume()
+                waiting = True
+        if waiting:
+            return
+        self._first_frame_timer.stop()
+        total_str = self._fmt(self._duration_ms / 1000.0)
+        status = f"已載入 {len(self._decoders)} 支，總長 {total_str}"
+        if failed:
+            status += f"（{', '.join(failed)} 沒有畫面）"
+        self.lbl_status.setText(status)
+        self.btn_play.setEnabled(len(failed) < len(self._decoders))
+        self.seek_slider.setEnabled(True)
+        # 載入 / seek 階段結束，把 live preview 還回去
+        self._emit_preview_resume()
 
     def _browse_folder(self):
         folder = QFileDialog.getExistingDirectory(self, "選擇錄影資料夾")
@@ -590,6 +620,7 @@ class PlaybackTab(QWidget):
         self._is_playing         = True
         self._play_start_t       = time.perf_counter()
         self._play_start_time_ms = self._current_time_ms
+        self._frames_taken       = {name: 0 for name in self._decoders}
         self.btn_play.setEnabled(False)
         self.btn_pause.setEnabled(True)
         self._timer.start()
@@ -620,11 +651,8 @@ class PlaybackTab(QWidget):
         self._ui_timer.stop()
         self._first_frame_timer.stop()
         self._is_playing = False
-        if self._probe_thread is not None and self._probe_thread.isRunning():
-            try: self._probe_thread.terminate()
-            except Exception: pass
-            self._probe_thread.wait(1000)
-        self._probe_thread = None
+        self._probe_gen += 1   # 探測中的結果作廢（不 terminate，見 __init__）
+        self._probe_threads = [t for t in self._probe_threads if t.isRunning()]
         for dec in self._decoders.values():
             dec.stop()
         self._decoders.clear()
@@ -657,14 +685,24 @@ class PlaybackTab(QWidget):
             self.pause_all()
             return
 
-        # 從每路 decoder 取最舊一幀顯示。若 buffer 空（decoder 還沒追上），跳過此 tick。
+        # 依 wall-clock 算「現在該播到第幾幀」，每路各自取到那一幀為止、只顯示最後一張。
+        # 原本每個 tick 固定每路取一幀：播放速度 = tick 頻率（16 ms ≈ 62.5 Hz，比 60 fps
+        # 快 4%；UI 忙時又會變慢），時間軸跟畫面對不上；某路 buffer 剛好空了少取一幀，
+        # 那一路就永久慢一幀 → 8 路慢慢不同步。現在落後的那路會丟幀追上。
+        due = int(elapsed_ms * DISPLAY_FPS / 1000.0) + 1   # +1：按下播放立刻出第一幀
         all_eof = True
         for name, dec in self._decoders.items():
-            frame = dec.pop_next()
+            taken = self._frames_taken.get(name, 0)
+            frame = None
+            while taken < due:
+                f = dec.pop_next()
+                if f is None:
+                    break   # decoder 還沒追上：下個 tick 再補
+                frame, taken = f, taken + 1
+            self._frames_taken[name] = taken
             if frame is not None:
-                all_eof = False
                 self._show_bgr(name, frame)
-            elif not dec.is_eof():
+            if not (dec.is_eof() and dec.buffer_count() == 0):
                 all_eof = False
         if all_eof:
             self.pause_all()
@@ -776,5 +814,7 @@ class PlaybackTab(QWidget):
 
     def closeEvent(self, event):
         self.clear_all()
+        for t in self._probe_threads:   # 每支檔 ffprobe 最多 10 秒，通常幾十 ms
+            t.wait(3000)
         if event:
             event.accept()

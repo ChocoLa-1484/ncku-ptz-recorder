@@ -1,5 +1,7 @@
 import os
 from onvif import ONVIFCamera
+from zeep.cache import SqliteCache
+from zeep.transports import Transport
 
 from utils.app_config import get_camera_credentials
 
@@ -8,11 +10,18 @@ from utils.app_config import get_camera_credentials
 # 到對的地方。我們自帶一份，路徑顯式指過去比較穩。
 _WSDL_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "wsdl")
 
+# 方向鍵 / 縮放的 ONVIF 呼叫在 UI 執行緒上跑。zeep 預設 operation_timeout=None（無限等），
+# 相機剛好沒回應時整個視窗會一直卡住 → 限制在幾秒內失敗（由 UI 顯示錯誤）。
+_OPERATION_TIMEOUT_S = 5
+
 
 class ptzControl(object):
     def __init__(self, IP="10.30.3.34"):
         # Initialize the ONVIF camera connection
-        self.mycam = ONVIFCamera(IP, 80, *get_camera_credentials(), wsdl_dir=_WSDL_DIR)
+        # cache=SqliteCache() 同 onvif 預設（CachingClient），只多了 operation_timeout
+        transport = Transport(cache=SqliteCache(), operation_timeout=_OPERATION_TIMEOUT_S)
+        self.mycam = ONVIFCamera(IP, 80, *get_camera_credentials(), wsdl_dir=_WSDL_DIR,
+                                 transport=transport)
         self.media = self.mycam.create_media_service()
         self.ptz = self.mycam.create_ptz_service()
         self.media_profile = self.media.GetProfiles()[0]

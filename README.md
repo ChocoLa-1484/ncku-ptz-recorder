@@ -18,7 +18,7 @@ PyQt5 GUI，錄影與解碼交給 ffmpeg 子行程，可選用 go2rtc 做本機 
 | 網路 | **接場館區網**，與相機同網段（預設 `10.30.3.0/24`），RTSP 走 TCP。8 台 1080p120 合計約 50~65 Mbps；經 VPN / 校園路由（ping > 5 ms）實測只撐約 2 台，8 台同時錄每台只收到 2~5 成的幀。`check.bat` 第 7 項會檢查 |
 | 硬碟 | 錄影檔很大（1080p120，~1.5 GB/分/路）；NAS 模式先寫本機 TEMP 再背景複製 |
 
-外部執行檔（**很大、不進版控**，下載方式見 [2-3](#2-3-外部執行檔必要)）：
+外部執行檔（**很大、不進版控**；`start.bat` 第一次執行會自動下載，見 [2-2](#2-2-一鍵安裝)）：
 
 | 檔案 | 版本 | 用途 |
 |---|---|---|
@@ -37,21 +37,20 @@ git clone https://github.com/ZhengMo1220/ncku-ptz-recorder.git
 cd ncku-ptz-recorder
 ```
 
-### 2-2. Python 環境（uv，建議）
+### 2-2. 一鍵安裝
 
-沒有 uv 先裝一次（PowerShell）：
+**直接雙擊 `start.bat`**（或在終端機執行 `.\start.bat`）。第一次執行會自動完成全部安裝，然後開啟 App：
 
-```powershell
-powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | iex"
-```
+1. 建立 `.venv`（Python 3.14）：有 [uv](https://docs.astral.sh/uv/) 就用 uv（會自己下載 Python 3.14）；沒有 uv 但有 `py -3.14` 就用它；兩者都沒有會**自動安裝 uv**。
+2. 安裝 `requirements.txt` 的套件。
+3. 下載 `ffmpeg.exe` / `ffprobe.exe` / `go2rtc.exe`（[2-3](#2-3-外部執行檔必要) 的固定版本，下載後檢查 SHA-256）放到專案根目錄。
+4. 沒有 `config.ini` 就從範本複製一份（**帳密還是要自己填**，見 [2-4](#2-4-相機帳密必要)）。
 
-然後在專案根目錄執行：
+需要網路，大約 1~3 分鐘（主要是 ffmpeg 的 109 MB）。之後每次執行只做快速檢查（約 0.2 秒、**不需要網路**，現場沒外網也能啟動）：缺什麼才補什麼，`requirements.txt` 有改才重新安裝套件。
 
-```bat
-install.bat
-```
-
-`install.bat` 會：有 uv 就用 `uv venv --python 3.14 .venv` + `uv pip install -r requirements.txt`；沒有 uv 才退回 `py -3.14 -m venv` + pip（需先從 python.org 裝 3.14）。順便從範本建立 `config.ini`。
+- 只想安裝、不開 App：執行 `install.bat`（可重複執行，只補缺的部分）。
+- 實際的檢查 / 安裝邏輯在 `setup_env.py`（只用標準函式庫）；要升級 ffmpeg / go2rtc 版本時改這個檔的網址和 SHA-256。
+- `.venv` 壞掉或想重裝：刪掉 `.venv` 資料夾再執行 `start.bat`。
 
 手動版：
 
@@ -60,11 +59,11 @@ uv venv --python 3.14 .venv
 uv pip install --python .venv\Scripts\python.exe -r requirements.txt
 ```
 
-> conda 也能用（`conda create -n ptz -c conda-forge python=3.14 pip`，`conda activate ptz` 後 `pip install -r requirements.txt`），`start.bat` / `packing.bat` 在沒有 `.venv` 時會使用目前已啟用的 conda 環境。
+> conda 也能用（`conda create -n ptz -c conda-forge python=3.14 pip`，`conda activate ptz` 後 `pip install -r requirements.txt`，再 `python main.py`）。`start.bat` 一律使用 `.venv`；`check.bat` / `packing.bat` 在沒有 `.venv` 時會使用目前已啟用的 conda 環境。
 
 ### 2-3. 外部執行檔（必要）
 
-這三個 exe 太大（ffmpeg/ffprobe 各約 100 MB），**不放在 GitHub**，要自己下載。以下連結都是**已測試過的固定版本**（與開發機上的檔案逐位元組相同），請不要換成最新版：程式裡有針對 ffmpeg 8.x 的 QSV 行為做處理，新版未經測試。
+這三個 exe 太大（ffmpeg/ffprobe 各約 100 MB），**不放在 GitHub**。`start.bat` / `install.bat` 會自動下載，以下是手動下載的備案（例如公司 / 學校網路擋自動下載時）。連結都是**已測試過的固定版本**（與開發機上的檔案逐位元組相同），請不要換成最新版：程式裡有針對 ffmpeg 8.x 的 QSV 行為做處理，新版未經測試。
 
 | 步驟 | 下載（點了直接下載 zip） | 從 zip 裡取出 |
 |---|---|---|
@@ -90,11 +89,7 @@ ncku-ptz-recorder\
 
 ### 2-4. 相機帳密（必要）
 
-帳密**不進版控**。複製範本並填入實際帳密：
-
-```bat
-copy config.example.ini config.ini
-```
+帳密**不進版控**。`start.bat` / `install.bat` 會從範本建立 `config.ini`（或手動 `copy config.example.ini config.ini`），用記事本打開填入實際帳密：
 
 ```ini
 [camera]
@@ -136,7 +131,9 @@ password = 相機密碼
 
 > PowerShell 不會執行目前資料夾的檔案，所以要加 `.\`（打 `start.bat` 會說無法辨識）。
 > 想先啟用環境再用 `python`：PowerShell 用 `.\.venv\Scripts\Activate.ps1`，cmd 用 `.venv\Scripts\activate.bat`。
-終端機會印出每台相機的連線、錄影、NAS 複製 log，除錯時很有用。`start.bat` 使用的直譯器順序：`.venv\` → 已啟用的 conda 環境 → `py -3.14`。啟動預設停在「多機攝影機」分頁。
+終端機會印出每台相機的連線、錄影、NAS 複製 log，除錯時很有用。`start.bat` 會先做 [2-2](#2-2-一鍵安裝) 的快速檢查，再用 `.venv\` 啟動；App 異常結束時視窗會停住讓你看錯誤訊息。啟動預設停在「多機攝影機」分頁。
+
+錄影中或還在複製到 NAS 時按關閉，會先跳確認視窗。
 
 **VS Code**：
 
@@ -154,8 +151,8 @@ password = 相機密碼
 
 | 分頁 | 檔案 | 功能 |
 |---|---|---|
-| 單機攝影機 | `ptz_control/camera_tab_control.py` | 選一台相機看大畫面、ONVIF PTZ 方向/zoom 控制（限 `Ptz*`）、單路錄影。錄影中會顯示紅點 `recording_status_label`。「影像設定…」可直接調相機畫面（見下方「相機影像設定」） |
-| 多機攝影機 | `ptz_control/multi_camera_tab.py` | 2×4 格線同時預覽 8 台 `Ptz01~Ptz08`、勾選多台同步錄影、可勾選要不要連線（壓力測試承載上限）。點格子會跳到「單機攝影機」分頁並連線那台（可直接操作 PTZ） |
+| 單機攝影機 | `ptz_control/camera_tab_control.py` | 選一台相機看大畫面、ONVIF PTZ 方向/zoom 控制（限 `Ptz*`）、單路錄影。錄影中會顯示紅點 `recording_status_label`。「影像設定…」可直接調相機畫面（見下方「相機影像設定」）。切到別的分頁時這台的預覽會斷線（PTZ 連線保留），切回來再連；錄影中不斷 |
+| 多機攝影機 | `ptz_control/multi_camera_tab.py` | 2×4 格線同時預覽 8 台 `Ptz01~Ptz08`、勾選多台同步錄影、可勾選要不要連線（壓力測試承載上限）。點格子會跳到「單機攝影機」分頁並連線那台（可直接操作 PTZ）。切到單機分頁時 8 台的預覽會斷線，切走後每台隔 0.3 秒連回來（見下方「預覽暫停」） |
 | 同步播放 | `playback_tab.py` | 選一個錄影資料夾，依相機名前綴配對 mp4，8 路同步回放。依各檔第一幀的時間戳記（PTS `start_time`）對齊（`ALIGN_MODE = "pts"`），見下方「多路同步」 |
 
 ### 相機影像設定（單機分頁「影像設定…」）
@@ -188,12 +185,25 @@ App 本身不改顏色：預覽 / 回放依串流標示的全幅 BT.709 轉 RGB�
   - `StreamThread(QThread)`：UI 端代理，把 worker 的 JPEG 幀丟上 GUI，並轉發 `start_recording` / `pause_preview` / `resume_preview` / `stop` 等指令。
 - 錄影管線是 **`ffmpeg -i rtsp ... -c:v copy out.mp4`**（零解碼零編碼，直接抄 H.264 packet）。所以 `start_recording()` 的 `target_fps` / `frame_size` / `fourcc` 參數目前**沒有作用**，錄的是相機原生串流。
 
+**預覽暫停**：只有眼前這個分頁的預覽連著（`main.py` 的 `_on_tab_changed`）。worker 收到 `pause_preview` 會結束預覽 ffmpeg，RTSP 連線跟著斷開（go2rtc 模式下沒人看的相機，go2rtc 也會斷開跟相機的連線）；worker 行程保留，恢復時只重開 ffmpeg。
+
+- 單機分頁：離開時 `PtzTabControl.set_tab_active(False)` 暫停那台的預覽，切回來恢復。不在分頁時不自動重連；串流在這期間斷了，切回來馬上重連。
+- 多機分頁：`MultiCameraTab.pause_previews(reason)` / `resume_previews(reason)`，兩個來源，全部解除才恢復，恢復時每台隔 0.3 秒：
+  - `"single_tab"`：切到單機分頁（`main.py` 的 `_on_tab_changed`）。多機畫面反正看不到，斷開可把 iGPU 解碼、網路頻寬留給單機大畫面。
+  - `"playback"`：同步播放分頁載入 / seek 等第一幀期間（避免 8 路回放 + 8 路預覽同時初始化 QSV 解碼器）。
+
+兩個分頁都一樣：正在錄影的相機不受影響（錄影時預覽要不要開，照「錄影時保留預覽」）。多機分頁暫停期間不會連還沒連上的相機、也不會自動重連。
+
 ### go2rtc 模式（`USE_GO2RTC`，預設 `True`）
 
 `utils/stream_thread.py` 頂端的 `USE_GO2RTC`：
 
 - `True`：`main.py` 啟動時跑 `go2rtc.exe -config go2rtc.yaml`，所有 RTSP 改連 `rtsp://127.0.0.1:8554/<camera_name>`。每台相機只被 go2rtc 連**一次**再分流給預覽+錄影 → 錄影時開預覽較不掉幀。除錯頁：`http://127.0.0.1:1984`。
 - `False`：直連相機（`rtsp://user:pwd@ip:554/stream0`），錄影時強制暫停預覽（相機被連兩次會掉幀）。
+
+go2rtc 用 Windows Job Object 綁在 App 上（`utils/proc_utils.kill_with_this_process`）：App 當掉、被工作管理員結束、VS Code 停止除錯時，go2rtc 會跟著結束，錄影的 ffmpeg 收不到串流會在 1 秒內自己正常收尾（檔案完整），不會一直錄到硬碟滿。沒結束的錄影檔下次開 App 時會被移到桌面（見 NAS staging）。直連模式（`USE_GO2RTC=False`）沒有這層保護。
+
+錄影中某台出錯（起錄失敗、錄影 ffmpeg 中途結束）時，多機分頁會在那一格左上角標紅字「● 錄影中斷」，所有錯誤彙整在同一個視窗，不會每台各跳一個。標示在下次開始錄影時清掉。
 
 go2rtc 模式下起錄時，`utils/onvif_sync.py` 的 `KeyframeSyncer` 會用 ONVIF `SetSynchronizationPoint` 命令 8 台同時送 I-frame。**實測（2026-11）這批相機會回應成功但不會真的插 I-frame**（關鍵幀仍固定每 1.000 s 一個），所以起錄仍會散 0~1 s（GOP 1 s），由回放對齊處理，見下方。
 
@@ -209,7 +219,9 @@ go2rtc 模式下起錄時，`utils/onvif_sync.py` 的 `KeyframeSyncer` 會用 ON
 
 NAS 模式錄影先寫 `%TEMP%\PTZ_staging\<session>\`，停錄後 daemon thread `shutil.copy2` 到 NAS（預設 `Z:\PTZ recordings`）。理由：8 路 1080p120 直寫 SMB 會掉 2~3% 幀。NAS 連不到時檔案改存桌面 `PTZ recordings\`（不會被 24h 清理刪掉）。
 
-**開始錄影前**會先檢查 NAS 路徑的根（如 `Z:\` 或 `\\server\share\`）是否存在（`utils/save_location.py`）；不存在就跳一次對話框，讓使用者選「改存桌面」/「選擇資料夾…」/「取消錄影」，並自動把存檔位置切到「自訂」。若錄影途中 NAS 才斷線，停錄後所有相機的複製失敗會彙整成**一個**視窗（不再每台各跳一次）。開機時 `cleanup_staging_dir()` 清 >24h 的 staging 孤兒檔。
+**開始錄影前**會先檢查 NAS 路徑的根（如 `Z:\` 或 `\\server\share\`）是否存在（`utils/save_location.py`）；不存在就跳一次對話框，讓使用者選「改存桌面」/「選擇資料夾…」/「取消錄影」，並自動把存檔位置切到「自訂」。若錄影途中 NAS 才斷線，停錄後所有相機的複製失敗會彙整成**一個**視窗（不再每台各跳一次）。
+
+複製到 NAS 時先寫 `<檔名>.part`、完成才改名，中斷時 NAS 上不會留下看起來完整的半截檔。App 在錄影 / 複製途中被關閉或當掉時，staging 裡沒進 NAS 的檔案會在下次啟動時由 `rescue_staging_files()` 移到桌面 `PTZ recordings\<session>\` 並跳視窗提示（舊版是 >24h 直接刪掉）。「桌面」用 Windows 的實際桌面位置（OneDrive 備份桌面時是 `OneDrive\Desktop`）。
 
 ---
 
@@ -282,7 +294,8 @@ tab.set_annotate_hook(fn)   # fn: (frame_bgr: np.ndarray, cam_name: str) -> np.n
 main.py                     進入點；建三個分頁、啟動/收 go2rtc、GC 調校
 main_window.ui / _ui.py     外框（QTabWidget），可 pyuic5 重生
 compile.bat                 只重生 main_window_ui.py（勿碰 ptz_control_ui.py）
-install.bat / start.bat     用 uv 建 .venv (Python 3.14) / 啟動
+start.bat                   一鍵啟動：先跑 install.bat /auto（快速檢查 / 自動安裝）再開 App
+install.bat / setup_env.py  建 .venv (Python 3.14)、裝套件、下載 ffmpeg/ffprobe/go2rtc、建 config.ini
 check.bat / check_env.py    環境自我檢查（exe、帳密、8 台相機、go2rtc）
 packing.bat / main.spec     PyInstaller onefile 打包
 config.example.ini          相機帳密範本 → 複製成 config.ini（不進版控）
