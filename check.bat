@@ -10,5 +10,5 @@ if exist .venv\Scripts\python.exe (
 ) else (
     set "PY=py -3.14"
 )
-%PY% check_env.py
+%PY% tools\check_env.py
 pause

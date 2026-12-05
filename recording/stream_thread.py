@@ -22,12 +22,12 @@ from typing import Optional, List
 
 from PyQt5.QtCore import pyqtSignal, QThread, Qt
 from PyQt5.QtGui import QImage, QPixmap
-from .ui_utils import _ensure_pixitem
-from .icons_utils import resource_path
-from .app_config import get_camera_credentials, ENV_USER, ENV_PASS
+from ui.ui_utils import _ensure_pixitem
+from utils.icons_utils import resource_path
+from utils.app_config import get_camera_credentials, ENV_USER, ENV_PASS
 from .hwaccel import get_hwaccel, decode_input_args, build_vf
-from .proc_utils import find_orphan_go2rtc_pids, kill_with_this_process
-from .save_location import DESKTOP_RECORDINGS_DIR
+from utils.proc_utils import find_orphan_go2rtc_pids, kill_with_this_process
+from .save_location import LOCAL_RECORDINGS_DIR
 
 # ffmpeg 執行檔位置：
 #   PyInstaller 打包 → 從 _MEIPASS 找 ffmpeg.exe
@@ -170,6 +170,8 @@ STAGING_ROOT = os.path.join(tempfile.gettempdir(), "PTZ_staging")
 # 舊版 staging 位置（Documents\PTZ recordings\.staging），只為了把遺留的檔案救出來。
 _LEGACY_STAGING_ROOT = os.path.join(os.path.expanduser("~"), "Documents", "PTZ recordings", ".staging")
 _RESCUE_SUFFIX = ".rescue"
+# 「本機也留一份」時已上傳到 NAS、但搬到本機失敗而留在 staging 的檔案，旁邊放這個標記
+_UPLOADED_SUFFIX = ".uploaded"
 
 
 def _unique_path(path: str) -> str:
@@ -182,10 +184,10 @@ def _unique_path(path: str) -> str:
 
 
 def rescue_staging_files(min_age_secs: int = 60) -> List[str]:
-    """把 staging 裡「沒複製到 NAS」的錄影搬到桌面 PTZ recordings\\<session>\\，回傳搬過去的路徑。
+    """把 staging 裡「沒複製到 NAS」的錄影搬到本機 PTZ recordings（程式資料夾）\\<session>\\，回傳搬過去的路徑。
 
     staging 裡留下的檔案 = App 當掉、或在錄影 / 複製到 NAS 途中被關閉的錄影，是還沒進 NAS
-    的唯一一份。舊版會把 >24h 的直接刪掉（等於刪掉錄影），改成搬到桌面（跟 NAS 複製失敗
+    的唯一一份。舊版會把 >24h 的直接刪掉（等於刪掉錄影），改成搬到本機 PTZ recordings（跟 NAS 複製失敗
     時的處理一樣）。應在 UI 啟動時呼叫一次。
 
     不會動到另一個執行中 App 正在用的檔案：
@@ -193,15 +195,19 @@ def rescue_staging_files(min_age_secs: int = 60) -> List[str]:
       - 剛錄完（min_age_secs 內修改過）的也跳過，留給它自己複製。
     """
     rescued: List[str] = []
+    already_on_nas = 0
     now = time.time()
     for staging_root in (STAGING_ROOT, _LEGACY_STAGING_ROOT):
         if not os.path.isdir(staging_root):
             continue
         for dirpath, _dirnames, filenames in os.walk(staging_root, topdown=False):
             session = os.path.relpath(dirpath, staging_root)
-            dst_dir = DESKTOP_RECORDINGS_DIR if session == "." else os.path.join(DESKTOP_RECORDINGS_DIR, session)
+            dst_dir = LOCAL_RECORDINGS_DIR if session == "." else os.path.join(LOCAL_RECORDINGS_DIR, session)
             for f in filenames:
+                if f.endswith(_UPLOADED_SUFFIX):
+                    continue   # 標記檔，跟著它的錄影檔一起處理
                 p = os.path.join(dirpath, f)
+                marker = (p[:-len(_RESCUE_SUFFIX)] if f.endswith(_RESCUE_SUFFIX) else p) + _UPLOADED_SUFFIX
                 try:
                     if os.path.getsize(p) == 0:
                         os.remove(p)                      # 起錄就失敗的空檔，沒有內容可救
@@ -214,16 +220,31 @@ def rescue_staging_files(min_age_secs: int = 60) -> List[str]:
                     os.makedirs(dst_dir, exist_ok=True)
                     dst = _unique_path(os.path.join(dst_dir, os.path.basename(held)[:-len(_RESCUE_SUFFIX)]))
                     shutil.move(held, dst)
-                    rescued.append(dst)
+                    if os.path.exists(marker):
+                        os.remove(marker)                 # 已經在 NAS 上，只是本機那份沒搬好 → 不算「沒進 NAS」
+                        already_on_nas += 1
+                    else:
+                        rescued.append(dst)
                 except OSError:
                     pass
+            for f in filenames:                           # 對應的錄影檔已不在 → 標記檔也收掉
+                if f.endswith(_UPLOADED_SUFFIX):
+                    m = os.path.join(dirpath, f)
+                    data = m[:-len(_UPLOADED_SUFFIX)]
+                    if not os.path.exists(data) and not os.path.exists(data + _RESCUE_SUFFIX):
+                        try:
+                            os.remove(m)
+                        except OSError:
+                            pass
             if dirpath != staging_root:
                 try:
                     os.rmdir(dirpath)  # 空目錄就順手收掉
                 except OSError:
                     pass
     if rescued:
-        print(f"[staging] 找到 {len(rescued)} 支沒複製到 NAS 的錄影，已移到 {DESKTOP_RECORDINGS_DIR}")
+        print(f"[staging] 找到 {len(rescued)} 支沒複製到 NAS 的錄影，已移到 {LOCAL_RECORDINGS_DIR}")
+    if already_on_nas:
+        print(f"[staging] {already_on_nas} 支已上傳 NAS 的本機備份補搬到 {LOCAL_RECORDINGS_DIR}")
     return rescued
 
 
@@ -262,6 +283,7 @@ def camera_worker_process(
     rec_active           = False
     save_path: Optional[str]            = None   # 當前錄影檔（NAS 模式下指 staging 暫存路徑）
     nas_destination_path: Optional[str] = None   # 非 None 時，stop_rec 會把 save_path 複製到此
+    keep_local_copy      = False  # NAS 模式：複製到 NAS 後本機也留一份（程式資料夾 PTZ recordings）
 
     # 錄影管線（2026-05-12 重構）：ffmpeg child 自己連 RTSP、自己抄 H.264 packet
     # 進 mp4 (-c copy)。worker 主迴圈只負責 cv2 預覽。陳子權 2024 V1B4 已驗證此路徑可行；
@@ -349,7 +371,7 @@ def camera_worker_process(
     def _report_conn_error():
         # 繞過 go2rtc 直接問相機，找出原因（帳密錯 / 網路不通…）回報給 UI
         try:
-            from .camera_check import diagnose_camera
+            from camera.camera_check import diagnose_camera
             _ok, _reason = diagnose_camera(camera_ip, rtsp_user, rtsp_pass, rtsp_port)
             if _ok:
                 _reason = "相機本身正常，但經 go2rtc 開串流失敗（稍後會自動重試）"
@@ -606,7 +628,7 @@ def camera_worker_process(
                 # 理由：8 路 1080p120 直寫 SMB 會掉 2-3% 幀（FFmpeg file output buffer 只有 256KB、
                 # 每秒 ~380 次 SMB write call 撞 per-RTT 開銷）。Frigate / OBS PR #5717 都採此模式。
                 # 若 staging 不可用，fallback 鏈順著走，最壞直寫 NAS（退回舊行為）。
-                _desktop_fallback = DESKTOP_RECORDINGS_DIR
+                _desktop_fallback = LOCAL_RECORDINGS_DIR
                 custom_dir  = cmd.get("custom_dir")
                 _nas_dir    = cmd.get("nas_dir")   or r"Z:\PTZ recordings"
                 # staging 暫存固定用系統 TEMP（保證存在、本機磁碟，通常是
@@ -620,13 +642,13 @@ def camera_worker_process(
                 elif cmd.get("save_to_nas", False):
                     nas_target_root = _nas_dir
                     # staging 只用 TEMP\PTZ_staging（保證存在的本機磁碟）；
-                    # 不可用就直寫 NAS（會掉幀），再不行退桌面。
+                    # 不可用就直寫 NAS（會掉幀），再不行退本機 PTZ recordings。
                     _candidates = [(_temp_staging, "staging"),
                                    (_nas_dir, "nas"),
                                    (_desktop_fallback, "desktop")]
                 else:
                     # 移除「本機」模式後 UI 只剩 NAS / 自訂，理論上不會走到這；
-                    # 保險起見退到桌面，避免 worker 因無候選路徑而中止。
+                    # 保險起見退到本機 PTZ recordings，避免 worker 因無候選路徑而中止。
                     _candidates = [(_desktop_fallback, "desktop")]
 
                 target_dir, selected_label = None, None
@@ -640,7 +662,7 @@ def camera_worker_process(
                         elif _label == "nas":
                             print(f"[{camera_name}] [WARN] staging 不可用，直接寫 NAS: {_nas_dir}（可能掉幀）")
                         elif _label == "desktop":
-                            print(f"[{camera_name}] [WARN] 備援至桌面: {_desktop_fallback}")
+                            print(f"[{camera_name}] [WARN] 備援至本機: {_desktop_fallback}")
                         break
                     except Exception as _e:
                         print(f"[{camera_name}] 路徑 {_d} 不可用 ({_e})，嘗試下一個...")
@@ -668,6 +690,7 @@ def camera_worker_process(
                     nas_destination_path = os.path.join(_nas_dst_dir, f"{safe_name}_{dt}.mp4")
                 else:
                     nas_destination_path = None
+                keep_local_copy = bool(cmd.get("keep_local")) and nas_destination_path is not None
 
                 # 精確同步等待 + 預熱：在 start_at - PREAMBLE_SECS 啟動 ffmpeg，
                 # 讓 RTSP handshake / keyframe wait 在 start_at 之前完成。
@@ -772,11 +795,11 @@ def camera_worker_process(
                     ffmpeg_stderr_thread.join(timeout=1.0)
 
                 # NAS staging → 背景複製到 NAS（不阻塞 worker 主迴圈，使用者可立即開始下一段錄影）。
-                # 失敗時把 staging 檔搬到桌面，UI 跳警告，資料絕對不丟。
-                # 複製途中 App 被關閉 → staging 檔下次啟動時由 rescue_staging_files() 搬到桌面。
+                # 失敗時把 staging 檔搬到本機 PTZ recordings，UI 跳警告，資料絕對不丟。
+                # 複製途中 App 被關閉 → staging 檔下次啟動時由 rescue_staging_files() 搬到本機 PTZ recordings。
                 if nas_destination_path and save_path and os.path.isfile(save_path):
                     def _copy_to_nas(src=save_path, dst=nas_destination_path,
-                                     q=result_queue, name=camera_name):
+                                     q=result_queue, name=camera_name, keep_local=keep_local_copy):
                         t0 = time.time()
                         part = dst + ".part"
                         try:
@@ -784,10 +807,30 @@ def camera_worker_process(
                             # 先寫 .part 再改名：複製被中斷時 NAS 上不會留下「看起來完整」的半截 mp4
                             shutil.copy2(src, part)
                             os.replace(part, dst)
-                            try:
-                                os.remove(src)
-                            except OSError as _re:
-                                print(f"[{name}] NAS 複製成功但 staging 檔刪除失敗: {_re}")
+                            if keep_local:
+                                # 本機也留一份：staging 檔搬到程式資料夾「PTZ recordings/<session>」
+                                # （TEMP 跟程式資料夾在同一顆磁碟時只是改名，瞬間完成）
+                                try:
+                                    _session = os.path.basename(os.path.dirname(src))
+                                    _keep_dir = os.path.join(LOCAL_RECORDINGS_DIR, _session)
+                                    os.makedirs(_keep_dir, exist_ok=True)
+                                    _kept = _unique_path(os.path.join(_keep_dir, os.path.basename(src)))
+                                    shutil.move(src, _kept)
+                                    print(f"[{name}] 本機保留: {_kept}")
+                                except OSError as _me:
+                                    # 搬不動就留在 staging；下次啟動 rescue_staging_files() 會搬到本機。
+                                    # 留一個標記，讓它知道這支已經上傳到 NAS，不要誤報「沒複製到 NAS」。
+                                    print(f"[{name}] 本機保留失敗，檔案留在 {src}: {_me}")
+                                    try:
+                                        with open(src + _UPLOADED_SUFFIX, "w", encoding="utf-8") as _mf:
+                                            _mf.write(dst)
+                                    except OSError:
+                                        pass
+                            else:
+                                try:
+                                    os.remove(src)
+                                except OSError as _re:
+                                    print(f"[{name}] NAS 複製成功但 staging 檔刪除失敗: {_re}")
                             elapsed = time.time() - t0
                             print(f"[{name}] NAS 複製完成 ({elapsed:.1f}s): {dst}")
                             q.put({"type": "nas_copy_done", "src": src, "dst": dst,
@@ -798,20 +841,20 @@ def camera_worker_process(
                             except OSError:
                                 pass
                             # NAS 連不到：src 還在 TEMP\PTZ_staging。為了「沒 NAS 的電腦也絕不掉資料」，
-                            # 把檔案搬到使用者看得到的桌面 PTZ recordings。
+                            # 把檔案搬到程式資料夾的 PTZ recordings。
                             _rescued = src
                             try:
                                 _session = os.path.basename(os.path.dirname(src))
-                                _rescue_root = DESKTOP_RECORDINGS_DIR
+                                _rescue_root = LOCAL_RECORDINGS_DIR
                                 _rescue_dir = _rescue_root if _session in ("", "PTZ_staging") \
                                     else os.path.join(_rescue_root, _session)
                                 os.makedirs(_rescue_dir, exist_ok=True)
                                 _rescued = os.path.join(_rescue_dir, os.path.basename(src))
                                 shutil.move(src, _rescued)
-                                print(f"[{name}] NAS 複製失敗: {e}，已改存桌面: {_rescued}")
+                                print(f"[{name}] NAS 複製失敗: {e}，已改存本機: {_rescued}")
                             except Exception as _me:
-                                # 連搬桌面都失敗（極罕見）才退回保留在 TEMP
-                                print(f"[{name}] NAS 複製失敗且搬桌面失敗 ({_me})，檔案保留: {src}")
+                                # 連搬到本機 PTZ recordings 都失敗（極罕見）才退回保留在 TEMP
+                                print(f"[{name}] NAS 複製失敗且搬到本機 PTZ recordings 失敗 ({_me})，檔案保留: {src}")
                             q.put({"type": "nas_copy_error",
                                    "msg": f"NAS 複製失敗 ({e})。檔案已存本機: {_rescued}",
                                    "local_path": _rescued})
@@ -829,6 +872,7 @@ def camera_worker_process(
                 ffmpeg_stderr_buf    = []
                 save_path            = None
                 nas_destination_path = None
+                keep_local_copy      = False
                 print(f"[{camera_name}] 錄影結束。")
 
         except queue.Empty:
@@ -973,7 +1017,19 @@ class StreamThread(QThread):
             _interval = 0.005
         _next_t   = time.perf_counter()
 
-        while self.running:
+        while True:
+            if not self.running:
+                # 已要求結束。錄過影的 worker 可能還在寫檔尾 / 背景複製到 NAS：繼續收它的結果
+                # （NAS 複製完成 / 失敗），分頁才會更新狀態、跳失敗警告；worker 結束才離開。
+                if self._has_recorded and self.worker_alive():
+                    try:
+                        self._handle_result(self.result_queue.get(timeout=0.2))
+                    except queue.Empty:
+                        pass
+                    continue
+                self._drain_results()
+                break
+
             # 等到下一個節拍（小睡，保持 result_queue 仍每 ~interval 輪詢一次）
             _wait = _next_t - time.perf_counter()
             if _wait > 0:
@@ -1005,13 +1061,16 @@ class StreamThread(QThread):
                 pass
 
             if self.worker_process and not self.worker_process.is_alive():
-                # worker 剛結束時訊息（例如 conn_error 連線失敗原因）可能還在 queue 裡，收尾讀完
-                try:
-                    while True:
-                        self._handle_result(self.result_queue.get(timeout=0.3))
-                except queue.Empty:
-                    pass
+                self._drain_results()
                 break
+
+    def _drain_results(self):
+        # worker 剛結束時訊息（例如 conn_error 連線失敗原因、NAS 複製結果）可能還在 queue 裡，收尾讀完
+        try:
+            while True:
+                self._handle_result(self.result_queue.get(timeout=0.3))
+        except queue.Empty:
+            pass
 
     def _handle_result(self, result: dict):
         rtype = result.get("type")
@@ -1039,7 +1098,7 @@ class StreamThread(QThread):
                         frame_size=(1920, 1080), fourcc="avc1",
                         save_to_nas=False, custom_dir=None, start_at=None,
                         session_name=None, record_stream_path=None,
-                        nas_dir=None):
+                        nas_dir=None, keep_local=False):
         cmd = {
             "action":             "start_rec",
             "fps":                float(target_fps),
@@ -1051,6 +1110,7 @@ class StreamThread(QThread):
             "start_at":           start_at,
             "session_name":       session_name,
             "record_stream_path": record_stream_path,
+            "keep_local":         bool(keep_local),
         }
         self._has_recorded = True
         self.cmd_queue.put(cmd)
@@ -1079,6 +1139,25 @@ class StreamThread(QThread):
         proc = self.worker_process
         return proc is not None and proc.is_alive()
 
+    def finishing(self) -> bool:
+        """已要求結束，但錄過影的 worker 還在寫檔尾 / 複製到 NAS。"""
+        return not self.running and self._has_recorded and self.worker_alive()
+
+    def force_stop(self):
+        """不等收尾，直接結束 worker（關 App 時使用者選「強制關閉」）。
+        沒複製完的檔案留在 staging，下次啟動 rescue_staging_files() 會搬到本機。"""
+        self.request_stop()
+        proc = self.worker_process
+        if proc is not None and proc.is_alive():
+            try: proc.terminate()
+            except Exception: pass
+            proc.join(timeout=1.0)
+            if proc.is_alive():
+                try: proc.kill()
+                except Exception: pass
+                proc.join(timeout=0.5)
+        self.wait(2000)   # worker 結束後 run() 會讀完剩下的結果再離開
+
     def stop(self):
         self.request_stop()
         proc = self.worker_process
@@ -1089,9 +1168,10 @@ class StreamThread(QThread):
             proc.join(timeout=0.5)
             if proc.is_alive() and self._has_recorded:
                 # 錄過影的 worker 可能還在等 ffmpeg 寫完檔尾、或在背景複製到 NAS：強制終止會
-                # 讓複製中斷。讓它在背景自己做完再結束（daemon 行程，App 結束時才會一起收掉）。
+                # 讓複製中斷。讓它在背景做完；run() 會繼續收它的結果，worker 結束才離開
+                # （呼叫端要留著這個 StreamThread 的參考）。daemon 行程會在 App 結束時被收掉，
+                # 所以關 App 前 main.py 會先等它們做完（見 Main._wait_for_finishing_workers）。
                 print(f"[{self.camera_name}] worker 還在收尾錄影 / 複製到 NAS，於背景完成後結束")
-                self.quit()
                 return
             if proc.is_alive():
                 try: proc.terminate()   # Win32 TerminateProcess

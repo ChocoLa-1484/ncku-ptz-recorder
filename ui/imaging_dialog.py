@@ -14,7 +14,7 @@ from PyQt5.QtWidgets import (
     QRadioButton, QButtonGroup, QCheckBox, QPushButton, QComboBox, QGroupBox, QMessageBox,
 )
 
-from utils.camera_imaging import (
+from camera.camera_imaging import (
     CameraImaging, NUMERIC_KEYS, WB_GAIN_KEYS, load_backups, save_backup_once,
 )
 

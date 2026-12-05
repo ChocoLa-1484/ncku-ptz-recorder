@@ -16,7 +16,7 @@ import os
 import sys
 import threading
 
-from .app_config import get_camera_credentials
+from utils.app_config import get_camera_credentials
 
 _PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 _WSDL_DIR = os.path.join(_PROJECT_ROOT, "wsdl")

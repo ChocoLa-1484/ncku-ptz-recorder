@@ -2,7 +2,7 @@
 REM Keep this file ASCII-only: cmd can mis-parse UTF-8 lines and run fragments.
 REM One-step setup. Safe to run again: only missing or outdated parts are done.
 REM   1. .venv with Python 3.14: uv (downloads Python itself) -> py -3.14 -> installs uv
-REM   2. setup_env.py: packages from requirements.txt (re-installed only when it changes),
+REM   2. tools\setup_env.py: packages from requirements.txt (re-installed only when it changes),
 REM      ffmpeg.exe / ffprobe.exe / go2rtc.exe (pinned versions, SHA-256 checked),
 REM      config.ini from config.example.ini
 REM start.bat runs this automatically as "install.bat /auto" (no pause on success).
@@ -36,7 +36,7 @@ py -3.14 -m venv .venv
 if errorlevel 1 goto :fail
 
 :venv_ready
-"%VPY%" setup_env.py
+"%VPY%" tools\setup_env.py
 if errorlevel 1 goto :fail
 
 if defined AUTO exit /b 0

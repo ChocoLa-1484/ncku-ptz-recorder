@@ -11,10 +11,10 @@ from PyQt5.QtWidgets import (
 )
 from PyQt5.QtCore import Qt, pyqtSignal, QTimer, QSize
 from PyQt5.QtGui import QFont, QColor, QPen
-from utils.stream_thread import StreamThread, rescue_staging_files, USE_GO2RTC
-from utils.save_location import nas_reachable, ask_local_dir_when_nas_missing, DESKTOP_RECORDINGS_DIR
-from utils.onvif_sync import KeyframeSyncer, SYNC_FIRE_BEFORE_START
-from utils.ui_utils import fit_grid_cell_size, grid_minimum_size_hint
+from recording.stream_thread import StreamThread, rescue_staging_files, USE_GO2RTC
+from recording.save_location import nas_reachable, ask_local_dir_when_nas_missing, LOCAL_RECORDINGS_DIR
+from camera.onvif_sync import KeyframeSyncer, SYNC_FIRE_BEFORE_START
+from ui.ui_utils import fit_grid_cell_size, grid_minimum_size_hint
 
 # health_timer：偵測 worker 死掉並自動重連。間隔拉長到 15s（原本 5s 會讓真的
 # 離線的相機每 5 秒洗一次「無法連線」log）；同一支連續重連失敗這麼多次就放棄，
@@ -136,12 +136,22 @@ class MultiCameraTab(QWidget):
         self.save_location_group.addButton(self.radio_nas,    0)
         self.save_location_group.addButton(self.radio_custom, 2)
 
+        # NAS 模式：上傳到 NAS 後本機也留一份（程式資料夾PTZ recordings）。沒勾 = 上傳完刪掉本機暫存
+        self.chk_keep_local = QCheckBox("上傳 NAS 後本機也留一份")
+        self.chk_keep_local.setFont(QFont("Arial", 10))
+        self.chk_keep_local.setToolTip(
+            "勾選：錄影先存本機，複製到 NAS 後，本機檔案移到\n"
+            + os.path.join(LOCAL_RECORDINGS_DIR, "<錄影時間>") + " 保留。\n"
+            "不勾：複製到 NAS 成功後刪除本機暫存檔。")
+
         path_layout.addLayout(_nas_row)
+        path_layout.addWidget(self.chk_keep_local)
         path_layout.addLayout(_custom_row)
 
         # 切換 radio 時，連帶把對應的路徑欄位 enable/disable，並 grey 掉沒選中的
         def _sync_path_enables():
             self.nas_path_edit.setEnabled(self.radio_nas.isChecked())
+            self.chk_keep_local.setEnabled(self.radio_nas.isChecked())
             self.custom_path_widget.setEnabled(self.radio_custom.isChecked())
         self.radio_nas.toggled.connect(_sync_path_enables)
         self.radio_custom.toggled.connect(_sync_path_enables)
@@ -196,6 +206,9 @@ class MultiCameraTab(QWidget):
 
         # ── 成員初始化 ─────────────────────────────────────────────────
         self.scenes, self.views, self.labels, self.threads = [], [], [], []
+        # 取消勾選時還在寫檔尾 / 上傳 NAS 的 StreamThread：留著 ref，讓上傳結果照樣回報，
+        # 關 App 時 main.py 也會等它們
+        self._background_threads = []
         self.checkboxes        = []   # 錄影選取
         self.connect_checkboxes = []  # 是否連線預覽（用來測試承載上限）
         self.pending_cameras = []
@@ -334,7 +347,7 @@ class MultiCameraTab(QWidget):
         self._recording_idx: set = set()   # 正在錄影的相機，暫停 / 恢復預覽時不動
 
         # 上次 App 當掉 / 在錄影或複製到 NAS 途中被關閉 → staging 裡留著沒進 NAS 的錄影，
-        # 搬到桌面並告訴使用者（舊版是 >24h 直接刪掉）
+        # 搬到本機 PTZ recordings 並告訴使用者（舊版是 >24h 直接刪掉）
         try:
             rescued = rescue_staging_files()
         except Exception as _e:
@@ -344,7 +357,7 @@ class MultiCameraTab(QWidget):
             QTimer.singleShot(1500, lambda n=len(rescued): QMessageBox.information(
                 self, "找到未複製到 NAS 的錄影",
                 f"上次有 {n} 支錄影沒有複製到 NAS（程式在錄影或複製途中被關閉）。\n\n"
-                f"已移到：{DESKTOP_RECORDINGS_DIR}\n\n需要的話請手動複製到 NAS。"))
+                f"已移到：{LOCAL_RECORDINGS_DIR}\n\n需要的話請手動複製到 NAS。"))
 
         # go2rtc 模式：建 ONVIF 同步器並預熱連線。錄影起錄時用 SetSynchronizationPoint
         # 強制 8 台同時送 I-frame，對齊起錄時間（解 go2rtc 起錄分散 ~1s 的問題）。
@@ -423,10 +436,14 @@ class MultiCameraTab(QWidget):
             # "QThread: Destroyed while thread is still running" → 整支程式 crash。
             self.threads[idx] = None
             try:
-                th.stop()         # ≤2s（grace 0.5s + terminate 1s + kill 0.5s）
-                th.wait(1500)     # 等 run() 確實 return
+                th.stop()         # ≤2s；錄過影的 worker 還在上傳 NAS 時會直接 return
+                if not th.finishing():
+                    th.wait(1500) # 等 run() 確實 return
             except Exception:
                 pass
+            self._background_threads = [t for t in self._background_threads if t.isRunning()]
+            if th.isRunning():
+                self._background_threads.append(th)
         # view 顯示「未連線」，跟「連線失敗黑畫面」做出視覺區別
         self.scenes[idx].clear()
         txt = self.scenes[idx].addText("未連線")
@@ -618,6 +635,7 @@ class MultiCameraTab(QWidget):
                         start_at=start_at,
                         session_name=session_name,
                         record_stream_path="stream0",
+                        keep_local=save_to_nas and self.chk_keep_local.isChecked(),
                     )
                     started_count += 1
                     _sync_idx.append(i)
@@ -635,7 +653,7 @@ class MultiCameraTab(QWidget):
             # 錄影中鎖住「保留預覽」選項（只在起錄當下讀取，中途切換不生效，停用免誤會）
             self.chk_keep_preview.setEnabled(False)
             self.record_seconds = 0
-            self.record_time_label.setText("00:00")
+            self._set_status_label("00:00")
             self.record_time_label.setVisible(True)
             self.record_timer.start()
         else:
@@ -705,22 +723,27 @@ class MultiCameraTab(QWidget):
     def _update_nas_progress_label(self):
         completed = self.nas_copy_done + self.nas_copy_errors
         total = self._nas_expected if self._nas_expected > 0 else self.nas_copy_started
-        self.record_time_label.setText(f"複製到 NAS: {completed}/{total}")
+        if self.record_timer.isActive():
+            return   # 上一段還在上傳、已經開始下一段錄影：左上角顯示錄影時間
+        self._set_status_label(f"上傳 NAS 中：{completed}/{total}")
         self.record_time_label.setVisible(True)
 
     def _on_all_nas_copies_done(self):
+        # 結果留在左上角，到下次開始錄影才清掉（原本 3 秒後就變回 00:00，容易沒看到）
+        _now = datetime.datetime.now().strftime("%H:%M")
+        _show = not self.record_timer.isActive()   # 已經在錄下一段 → 不蓋掉錄影時間
         if self.nas_copy_errors:
-            self.record_time_label.setText(f"NAS 複製完成（{self.nas_copy_errors} 個失敗，已存桌面）")
+            if _show:
+                self._set_status_label(
+                    f"⚠ NAS 上傳 {_now}：{self.nas_copy_errors} 支失敗", "#c62828")
             # 所有相機的失敗訊息彙整成一個視窗（原本每台各跳一次）
             QMessageBox.warning(self, "NAS 複製失敗",
                                 f"{self.nas_copy_errors} 支影片無法複製到 NAS，已改存本機：\n\n"
                                 + "\n".join(self._nas_error_msgs))
-        else:
-            self.record_time_label.setText(f"NAS 複製完成（{self.nas_copy_done}）")
+        elif _show:
+            self._set_status_label(f"✔ NAS 上傳完成 {_now}（{self.nas_copy_done} 支）", "#2e7d32")
         # _reset_recording_paths 用更新後的 last_recording_path（已被 nas_copy_done 改成 NAS 路徑）
         self._reset_recording_paths()
-        # 3 秒後若沒在錄影就清回 00:00
-        QTimer.singleShot(3000, self._clear_status_label_if_idle)
         self.nas_copy_started = 0
         self.nas_copy_done    = 0
         self.nas_copy_errors  = 0
@@ -728,9 +751,9 @@ class MultiCameraTab(QWidget):
         self._nas_expected    = 0
         self._nas_error_msgs  = []
 
-    def _clear_status_label_if_idle(self):
-        if not self.record_timer.isActive():
-            self.record_time_label.setText("00:00")
+    def _set_status_label(self, text: str, color: str = "black"):
+        self.record_time_label.setText(text)
+        self.record_time_label.setStyleSheet(f"color: {color}; margin-left: 2px;")
 
     def _reset_recording_paths(self):
         # 舊版會把剛錄好的檔路徑 emit 給「同步播放」分頁自動載入；現已改成使用者
@@ -772,7 +795,7 @@ class MultiCameraTab(QWidget):
 
     # ── 全機預覽暫停 / 恢復 ────────────────────────────────────────────
     # 誰要暫停用 reason 區分，全部解除才恢復：
-    #   "single_tab"：切到單機分頁（多機畫面看不到，斷開省 iGPU / 網路 / 相機連線）
+    #   "hidden"    ：切到其他分頁（多機畫面看不到，斷開省 iGPU / 網路 / 相機連線）
     #   "playback"  ：回放載入 + 等第一幀期間（避免 16 路解碼器同時初始化）
     # 正在錄影的相機（_recording_idx）不動：錄影時預覽是否暫停由「錄影時保留預覽」決定。
     def pause_previews(self, reason: str):
@@ -841,7 +864,8 @@ class MultiCameraTab(QWidget):
                 try: t.stop()
                 except Exception: pass
         for t in self.threads:
-            if t:
+            # 還在上傳 NAS 的不在這裡等（會卡住 UI），由 main.py 跳等待視窗
+            if t and not t.finishing():
                 try: t.wait(1500)
                 except Exception: pass
         if event: event.accept()

@@ -18,8 +18,8 @@ from PyQt5.QtCore import Qt, QSize, QTimer, QThread, pyqtSignal
 from PyQt5.QtGui import QFont, QImage, QPixmap
 
 from utils.icons_utils import resource_path
-from utils.ui_utils import fit_grid_cell_size, grid_minimum_size_hint
-from utils.hwaccel import get_hwaccel, decode_input_args, build_vf
+from ui.ui_utils import fit_grid_cell_size, grid_minimum_size_hint
+from recording.hwaccel import get_hwaccel, decode_input_args, build_vf
 
 
 DISPLAY_FPS       = 60                                  # 顯示幀率（同 ffmpeg -vf fps）

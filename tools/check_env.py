@@ -1,6 +1,6 @@
 """環境自我檢查：到現場 / 新電腦 clone 後，開 App 前先跑一次。
 
-    check.bat            （或 .venv\\Scripts\\python.exe check_env.py）
+    check.bat            （或 .venv\\Scripts\\python.exe tools\\check_env.py）
 
 逐項檢查並告訴你哪裡有問題、要怎麼修：
   1. Python 套件      2. ffmpeg / ffprobe / go2rtc     3. config.ini 帳密
@@ -15,7 +15,7 @@ import sys
 import time
 import concurrent.futures as cf
 
-os.chdir(os.path.dirname(os.path.abspath(__file__)))
+os.chdir(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))   # 專案根目錄
 sys.path.insert(0, os.getcwd())
 try:
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -88,7 +88,7 @@ for exe, args, want in [("ffmpeg.exe", ["-version"], "8.1.1"),
 # ── 3. 帳密 ──────────────────────────────────────────────────────
 section("3. 相機帳密（config.ini）")
 from utils.app_config import get_camera_credentials
-from utils.camera_check import credentials_look_unset, diagnose_camera
+from camera.camera_check import credentials_look_unset, diagnose_camera
 
 user, pwd = get_camera_credentials()
 cred_ok = not credentials_look_unset(user, pwd)
@@ -164,7 +164,7 @@ if not (exe_ok.get("go2rtc.exe") and exe_ok.get("ffprobe.exe")):
 elif port_busy_by_other:
     report(None, "go2rtc 轉流測試", "8554 port 被佔用，跳過")
 else:
-    from utils.stream_thread import maybe_start_go2rtc, stop_go2rtc
+    from recording.stream_thread import maybe_start_go2rtc, stop_go2rtc
     proc = maybe_start_go2rtc()
     try:
         for _ in range(30):
@@ -236,7 +236,7 @@ else:
 # ── 8. 解碼後端 ──────────────────────────────────────────────────
 section("8. 預覽解碼後端")
 if exe_ok.get("ffmpeg.exe"):
-    from utils.hwaccel import get_hwaccel
+    from recording.hwaccel import get_hwaccel
     hw = get_hwaccel(os.path.abspath("ffmpeg.exe"))
     report(True if hw != "sw" else None, f"解碼 = {hw}",
            {"qsv": "Intel iGPU", "cuda": "NVIDIA GPU", "sw": "CPU 軟解（8 路可能吃緊）"}[hw])
@@ -245,7 +245,7 @@ if exe_ok.get("ffmpeg.exe"):
 section("9. NAS 存檔位置")
 nas_root = os.path.splitdrive(r"Z:\PTZ recordings")[0] + "\\"
 report(True if os.path.isdir(nas_root) else None, f"NAS {nas_root}",
-       "存在" if os.path.isdir(nas_root) else "不存在（錄影前 App 會問要改存桌面或自選資料夾）")
+       "存在" if os.path.isdir(nas_root) else "不存在（錄影前 App 會問要改存本機或自選資料夾）")
 
 # ── 總結 ─────────────────────────────────────────────────────────
 fails = [r for r in results if r[0] is False]

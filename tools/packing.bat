@@ -3,7 +3,8 @@ REM Keep this file ASCII-only: cmd can mis-parse UTF-8 lines and run fragments.
 REM Build single-file dist\PtzRecorder.exe with PyInstaller (main.spec).
 REM Needs ffmpeg.exe / ffprobe.exe / go2rtc.exe in the project root.
 REM Interpreter order: .venv -> currently activated conda env -> py -3.14
-cd /d "%~dp0"
+REM Run from the project root (one level up from tools\): main.spec, ffmpeg.exe ...
+cd /d "%~dp0.."
 if exist .venv\Scripts\python.exe (
     set "PY=.venv\Scripts\python.exe"
 ) else if defined CONDA_PREFIX (

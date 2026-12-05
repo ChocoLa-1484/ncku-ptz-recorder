@@ -10,8 +10,7 @@ datas = [
     ('go2rtc.exe',    '.'),   # USE_GO2RTC=True 需要：本機 restream，相機只連一次再分流給預覽+錄影
     ('go2rtc.yaml',   '.'),   # go2rtc 的串流設定（Ptz01..Ptz08 → 各相機 RTSP）
     ('wsdl',          'wsdl'),
-    ('icons',         'icons'),
-    ('main_window.ui', '.'),
+    ('ui/icons',      'ui/icons'),
 ]
 
 # 相機帳密：有 config.ini 才打包進 exe（執行時也會優先讀 exe 旁邊的 config.ini）
@@ -68,5 +67,5 @@ exe = EXE(
     target_arch=None,
     codesign_identity=None,
     entitlements_file=None,
-    icon=['icons/video-camera.ico'],   # 用 .ico：給 .png 的話 PyInstaller 需另裝 Pillow 才能轉，否則打包失敗
+    icon=['ui/icons/video-camera.ico'],   # 用 .ico：給 .png 的話 PyInstaller 需另裝 Pillow 才能轉，否則打包失敗
 )

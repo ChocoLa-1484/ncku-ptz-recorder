@@ -2,18 +2,23 @@
 
 不檢查的話，沒掛 NAS 的電腦會照樣錄完，停錄後每台相機各跳一次「NAS 複製失敗」。
 
-本模組在 import 時不載入 QtWidgets，camera worker 子行程也能用 DESKTOP_RECORDINGS_DIR。
+本模組在 import 時不載入 QtWidgets，camera worker 子行程也能用 LOCAL_RECORDINGS_DIR。
 """
 import os
+import sys
 from pathlib import PureWindowsPath
 from typing import Optional
 
 
-def desktop_dir() -> str:
-    """使用者實際看到的桌面資料夾。
+def app_dir() -> str:
+    """程式所在資料夾：打包版是 exe 所在資料夾，開發版是專案根目錄（main.py 那層）。"""
+    if getattr(sys, "frozen", False):
+        return os.path.dirname(os.path.abspath(sys.executable))
+    return os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
-    Windows 開了 OneDrive 備份時桌面在 OneDrive\\Desktop，~/Desktop 不是使用者看到的
-    桌面 →「已改存桌面」的檔案會找不到。用 SHGetKnownFolderPath 取真正位置。"""
+
+def desktop_dir() -> str:
+    """使用者實際看到的桌面資料夾（OneDrive 備份桌面時是 OneDrive\\Desktop）。"""
     if os.name == "nt":
         try:
             import ctypes
@@ -33,8 +38,27 @@ def desktop_dir() -> str:
     return os.path.join(os.path.expanduser("~"), "Desktop")
 
 
-# NAS 連不到時的備援位置；也是 NAS 複製失敗 / staging 救援檔案的去處
-DESKTOP_RECORDINGS_DIR = os.path.join(desktop_dir(), "PTZ recordings")
+def _writable_dir(path: str) -> bool:
+    """真的試寫一個暫存檔（os.access 在 Windows 看不出 ACL，例如 C:\\Program Files）。"""
+    import tempfile
+    try:
+        with tempfile.TemporaryFile(dir=path):
+            return True
+    except OSError:
+        return False
+
+
+def _local_recordings_dir() -> str:
+    # 預設：程式資料夾\PTZ recordings。程式資料夾不能寫（例如 exe 放在 C:\Program Files）
+    # → 退回桌面\PTZ recordings，避免「改存本機」/ 救援檔案失敗。
+    if _writable_dir(app_dir()):
+        return os.path.join(app_dir(), "PTZ recordings")
+    return os.path.join(desktop_dir(), "PTZ recordings")
+
+
+# 本機錄影位置：NAS 上傳後本機留一份、NAS 連不到時改存本機、NAS 複製失敗 / staging 救援的檔案，
+# 都放這裡
+LOCAL_RECORDINGS_DIR = _local_recordings_dir()
 
 
 def nas_reachable(nas_dir: str) -> bool:
@@ -56,8 +80,9 @@ def ask_local_dir_when_nas_missing(parent, nas_dir: str) -> Optional[str]:
     box.setIcon(QMessageBox.Warning)
     box.setWindowTitle("NAS 無法存取")
     box.setText(f"找不到 NAS 存檔位置：\n{nas_dir}\n\n"
-                f"這台電腦可能沒有掛載 {PureWindowsPath(nas_dir).anchor or nas_dir}。要改存到哪裡？")
-    btn_desktop = box.addButton("改存桌面", QMessageBox.AcceptRole)
+                f"這台電腦可能沒有掛載 {PureWindowsPath(nas_dir).anchor or nas_dir}。要改存到哪裡？\n\n"
+                f"「改存本機」= {LOCAL_RECORDINGS_DIR}")
+    btn_desktop = box.addButton("改存本機", QMessageBox.AcceptRole)
     btn_browse  = box.addButton("選擇資料夾…", QMessageBox.ActionRole)
     box.addButton("取消錄影", QMessageBox.RejectRole)
     box.setDefaultButton(btn_desktop)
@@ -65,8 +90,13 @@ def ask_local_dir_when_nas_missing(parent, nas_dir: str) -> Optional[str]:
 
     clicked = box.clickedButton()
     if clicked is btn_desktop:
-        os.makedirs(DESKTOP_RECORDINGS_DIR, exist_ok=True)
-        return DESKTOP_RECORDINGS_DIR
+        try:
+            os.makedirs(LOCAL_RECORDINGS_DIR, exist_ok=True)
+        except OSError as e:
+            QMessageBox.warning(parent, "無法建立資料夾",
+                                f"無法建立 {LOCAL_RECORDINGS_DIR}：\n{e}\n\n請改用「選擇資料夾…」。")
+            return None
+        return LOCAL_RECORDINGS_DIR
     if clicked is btn_browse:
         folder = QFileDialog.getExistingDirectory(parent, "選擇存檔資料夾")
         return folder or None

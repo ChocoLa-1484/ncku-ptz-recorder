@@ -19,7 +19,7 @@ import os
 import time
 import threading
 
-from .app_config import get_camera_credentials
+from utils.app_config import get_camera_credentials
 
 _WSDL_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "wsdl")
 

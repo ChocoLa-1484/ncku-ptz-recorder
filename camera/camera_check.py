@@ -10,7 +10,7 @@ go2rtc 模式下 App 連的是本機 127.0.0.1:8554，相機真正的錯誤（�
 import os
 import subprocess
 
-from .icons_utils import resource_path
+from utils.icons_utils import resource_path
 
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 

@@ -1,3 +1,4 @@
+import os
 import time
 import datetime
 from typing import Optional
@@ -11,9 +12,9 @@ from PyQt5.QtGui import QIcon, QFont
 from PyQt5.QtCore import Qt, QThread, pyqtSignal, QTimer
 
 from .ptz_control_ui import Ui_ptz_control
-from utils.stream_thread import StreamThread, USE_GO2RTC
-from utils.save_location import nas_reachable, ask_local_dir_when_nas_missing
-from .ptz_control import ptzControl
+from recording.stream_thread import StreamThread, USE_GO2RTC
+from recording.save_location import nas_reachable, ask_local_dir_when_nas_missing, LOCAL_RECORDINGS_DIR
+from camera.ptz_control import ptzControl
 from .imaging_dialog import ImagingDialog
 from utils.icons_utils import resource_path
 
@@ -106,7 +107,7 @@ class PtzTabControl(QWidget):
     def _setup_icons(self):
         def set_icon(btn_attr, filename):
             if hasattr(self.ui, btn_attr):
-                path = resource_path(f'./icons/{filename}')
+                path = resource_path(f'ui/icons/{filename}')
                 getattr(self.ui, btn_attr).setIcon(QIcon(path))
         set_icon("move_up_button", "up-arrow.png")
         set_icon("move_down_button", "down-arrow.png")
@@ -178,12 +179,22 @@ class PtzTabControl(QWidget):
         self.save_location_group.addButton(self.radio_nas,    0)
         self.save_location_group.addButton(self.radio_custom, 2)
 
+        # NAS 模式：上傳到 NAS 後本機也留一份（程式資料夾PTZ recordings）。沒勾 = 上傳完刪掉本機暫存
+        self.chk_keep_local = QCheckBox("上傳 NAS 後本機也留一份")
+        self.chk_keep_local.setFont(QFont("Arial", 10))
+        self.chk_keep_local.setToolTip(
+            "勾選：錄影先存本機，複製到 NAS 後，本機檔案移到\n"
+            + os.path.join(LOCAL_RECORDINGS_DIR, "<錄影時間>") + " 保留。\n"
+            "不勾：複製到 NAS 成功後刪除本機暫存檔。")
+
         path_layout.addLayout(nas_row)
+        path_layout.addWidget(self.chk_keep_local)
         path_layout.addLayout(custom_row)
 
         # 切換 radio 時，連帶把對應的路徑欄位 enable/disable，並 grey 掉沒選中的
         def _sync_path_enables():
             self.nas_path_edit.setEnabled(self.radio_nas.isChecked())
+            self.chk_keep_local.setEnabled(self.radio_nas.isChecked())
             self.custom_path_widget.setEnabled(self.radio_custom.isChecked())
         self.radio_nas.toggled.connect(_sync_path_enables)
         self.radio_custom.toggled.connect(_sync_path_enables)
@@ -539,7 +550,9 @@ class PtzTabControl(QWidget):
         self._start_connect_camera()
 
     def _ptz(self, action: str):
-        """送一個 PTZ 指令。相機沒回應 / 斷線時顯示原因，不讓例外往外丟（PyQt5 會整個結束 App）。"""
+        """送一個 PTZ 指令。相機沒回應 / 斷線時顯示原因，不讓例外往外丟（PyQt5 會整個結束 App）。
+        失敗一次就停用方向 / 縮放鍵（每按一次都要等 ONVIF 逾時、再跳一次視窗）；
+        重新「讀取串流」連上 PTZ 後會再啟用。"""
         ctrl = self.ptz_control
         if ctrl is None:
             return
@@ -547,7 +560,11 @@ class PtzTabControl(QWidget):
             getattr(ctrl, action)()
         except Exception as e:
             print(f"[單機] PTZ {action} 失敗: {e}")
-            QMessageBox.warning(self, "PTZ 指令失敗", f"相機沒有回應 PTZ 指令：\n{e}")
+            self.ptz_control = None
+            self._enable_record_buttons_only()   # 方向 / 縮放鍵停用，錄影鍵不動
+            QMessageBox.warning(self, "PTZ 指令失敗",
+                                f"相機沒有回應 PTZ 指令，已停用方向 / 縮放鍵：\n{e}\n\n"
+                                "畫面和錄影不受影響。要再控制鏡頭，請重新按「讀取串流」。")
 
     def handle_move_up(self):    self._ptz("move_up")
     def handle_move_down(self):  self._ptz("move_down")
@@ -616,6 +633,7 @@ class PtzTabControl(QWidget):
             start_at=start_at,
             session_name=session_name,
             record_stream_path="stream0",
+            keep_local=save_to_nas and self.chk_keep_local.isChecked(),
         )
         if hasattr(self.ui, "recording_status_label"):
             self.ui.recording_status_label.setVisible(True)
@@ -626,8 +644,7 @@ class PtzTabControl(QWidget):
             self.ui.camera_select_combobox.setEnabled(False)
 
         self.record_seconds = 0
-        if hasattr(self.ui, "record_time_label"):
-            self.ui.record_time_label.setText("00:00")
+        self._set_status_label("00:00")
         self.record_timer.start()
 
     def stop_recording(self):
@@ -655,19 +672,24 @@ class PtzTabControl(QWidget):
             self._nas_copies_pending = max(0, self._nas_copies_pending - 1)
         if not hasattr(self.ui, "record_time_label"):
             return
-        if status == "started":
-            self.ui.record_time_label.setText("複製到 NAS...")
-        elif status == "done":
-            self.ui.record_time_label.setText("NAS 複製完成")
-            QTimer.singleShot(3000, self._clear_status_if_idle)
-        elif status == "error":
-            self.ui.record_time_label.setText("NAS 複製失敗（已存本機）")
-            QTimer.singleShot(4000, self._clear_status_if_idle)
+        # 結果一直顯示，到下次開始錄影才清掉（原本 3 秒後就變回 00:00，容易沒看到）。
+        # 已經在錄下一段 → 不蓋掉錄影時間。
+        if not self.record_timer.isActive():
+            _now = datetime.datetime.now().strftime("%H:%M")
+            if status == "started":
+                self._set_status_label("上傳 NAS 中…")
+            elif status == "done":
+                self._set_status_label(f"✔ NAS 上傳完成 {_now}", "#2e7d32")
+            elif status == "error":
+                self._set_status_label(f"⚠ NAS 上傳失敗 {_now}（已存本機）", "#c62828")
+        if status == "error":
             QMessageBox.warning(self, "NAS 複製失敗", msg)
 
-    def _clear_status_if_idle(self):
-        if not self.record_timer.isActive() and hasattr(self.ui, "record_time_label"):
-            self.ui.record_time_label.setText("00:00")
+    def _set_status_label(self, text: str, color: str = ""):
+        if not hasattr(self.ui, "record_time_label"):
+            return
+        self.ui.record_time_label.setText(text)
+        self.ui.record_time_label.setStyleSheet(f"color: {color};" if color else "")
 
     def _update_record_time(self):
         self.record_seconds += 1

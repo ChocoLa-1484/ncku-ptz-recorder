@@ -1,6 +1,6 @@
 """一鍵環境設定：start.bat / install.bat 會自動執行，平常不用手動跑。
 
-    .venv\\Scripts\\python.exe setup_env.py
+    .venv\\Scripts\\python.exe tools\\setup_env.py
 
 每次只補「缺的部分」；全部都在的話一下就結束，也不需要網路（現場沒外網也能啟動）：
   1. Python 套件：requirements.txt 有改（或套件不見）才重新安裝
@@ -23,7 +23,7 @@ import urllib.request
 import zipfile
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent
+ROOT = Path(__file__).resolve().parent.parent   # 專案根目錄
 REQUIREMENTS = ROOT / "requirements.txt"
 # 上次「安裝成功」時的 requirements.txt 內容。放在 .venv 裡：刪掉 .venv 就會跟著重裝。
 REQ_STAMP = Path(sys.prefix) / "requirements.installed"

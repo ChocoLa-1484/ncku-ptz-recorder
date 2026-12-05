@@ -4,7 +4,7 @@
 # 這個檔原本是 pyuic5 從 ptz_control.ui 產生的，但之後大量手改：
 #   - 右側改成 right_layout（QVBoxLayout），內含 ptz_groupBox + record_groupBox
 #   - record_layout 內加了錄影紅點 recording_status_label、record_time_label
-#   - camera_tab_control.py 會往 right_layout / record_layout 動態插入「存檔位置」面板
+#   - single_camera_tab.py 會往 right_layout / record_layout 動態插入「存檔位置」面板
 # 舊的 ptz_control.ui 已與此檔完全脫節並移除；重生會把上述元件全部蓋掉。
 # 要改版面直接編輯這個檔。
 

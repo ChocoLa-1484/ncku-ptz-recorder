@@ -14,9 +14,11 @@ dist/
 *.log
 
 # ── 錄影檔（很大，不進版控）──────────────────────
+# PTZ recordings/：本機錄影位置（NAS 上傳後保留 / NAS 連不到時改存 / 救援檔案）
+PTZ recordings/
 recordings/
 
-# ── 第三方執行檔（很大；手動放置，打包時會塞進 exe）─
+# ── 第三方執行檔（很大；install.bat 會自動下載，打包時會塞進 exe）─
 ffmpeg.exe
 ffprobe.exe
 go2rtc.exe
